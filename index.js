@@ -18,24 +18,26 @@
  *
  * Deliberately dependency-free apart from the two DSH services it injects.
  */
-import { readdir, readFile, rm, stat, mkdir, writeFile } from 'node:fs/promises'
+import { open, readdir, readFile, realpath, rm, stat, mkdir, writeFile } from 'node:fs/promises'
 import { join, basename, extname, isAbsolute } from 'node:path'
 import { LIBRARIES, MODE_FIELDS, MODE_NAMES, load, outputDirOf, save, sourceDirOf, tokenOf } from './lib/config.js'
-import { DIRECTOR_TYPES, FREE_AREA, MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, acceptForDecode, augmentImage, costWeight, encodeVibe, formatBalance, generate, insideFreeBand, legalAxis, noiseScheduleFor, persist, probe, proxyFor, readBaseImage, sniffImage, systemProxy, systemProxyInfo } from './lib/nai.js'
+import { DEFAULT_TOTAL_TIMEOUT_MS, DIRECTOR_TYPES, FREE_AREA, MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE, acceptForDecode, augmentImage, costWeight, encodeVibe, formatBalance, generate, insideFreeBand, legalAxis, noiseScheduleFor, persist, probe, proxyFor, readBaseImage, sniffImage, systemProxy, systemProxyInfo } from './lib/nai.js'
 import { listLibraries, lookup, rebuildIndex, resolveCharacter } from './lib/library.js'
-import { digest, safeJoin } from './lib/util.js'
-import { readNaiImage } from './lib/png-meta.js'
+import { digest, isWithin, safeJoin } from './lib/util.js'
+import { imageKind, readNaiImage } from './lib/png-meta.js'
 import { defineTool } from './lib/tool.js'
 import { createPool, fingerprintOf } from './lib/keypool.js'
-import { artistSourceOf, buildIndex, loadIndex, readArtistImage, searchArtists } from './lib/artists.js'
+import { artistSourceOf, loadIndex, readArtistImage, searchArtists } from './lib/artists.js'
 import { captionPage } from './lib/caption.js'
-import { looksLikeImageBlock, maybeParseImageBlock, parseImageBlock } from './lib/format.js'
+import { maybeParseImageBlock, parseImageBlock } from './lib/format.js'
 import { looksLikeAnyPage, looksLikeComicPage, maybeParseComicPage, parseComicPage } from './lib/comic.js'
 import { RECIPE_GROUPS, describeRecipe, normalizeRecipe, recipeFragments } from './lib/recipe.js'
 import { formatDoctor, runDoctor } from './lib/doctor.js'
+import { applyUpdate, checkForUpdates, detectInstallInfo, getAboutInfo, getUpdateJob, startAutoUpdateTimer } from './lib/updater.js'
 import { applyUcPreset, ucPresetText } from './lib/uc-presets.js'
 import { qualityTagText } from './lib/quality-tags.js'
 import { llmModels, llmStatus } from './lib/llm.js'
+import { optionalInt, optionalNumber as parseOptionalNumber } from './lib/num.js'
 import {
   CAPTION_TOOL,
   buildArgonTransport,
@@ -55,7 +57,7 @@ import {
   writePrompt
 } from './lib/writer.js'
 import { editCharacter, mergeEditDraft } from './lib/character-edit.js'
-import { STUDIO_SIZES, estimateView, formatBytes, generateView, listItems, nativePanelView, panelView, probeView, studioView, stripText, toolCard } from './lib/dsh-go.js'
+import { STUDIO_SIZES, estimateView, formatBytes, generateView, listItems, nativePanelView, probeView, stripText, toolCard } from './lib/dsh-go.js'
 import { fullIndex, fullRef, thumbRef } from './lib/thumbs.js'
 import {
   characterCoverFile,
@@ -87,7 +89,9 @@ const MAX_BODY_BYTES = 256 * 1024
 /** Ceiling for a base image uploaded from the browser's file picker. */
 const MAX_UPLOAD_BYTES = MAX_SOURCE_BYTES + 1024
 /** JSON ceiling for an inpaint call: a base image and a mask as data URLs. */
-const MAX_INPAINT_BODY_BYTES = 8 * 1024 * 1024
+const MAX_INPAINT_BODY_BYTES = 24 * 1024 * 1024
+/** Maximum image size accepted by `nai_read_image` / `/png-meta` / sandboxed image routes. */
+const MAX_READ_IMAGE_BYTES = 32 * 1024 * 1024
 /** Newest-first page size ceiling for the gallery. */
 const MAX_GALLERY = 600
 /**
@@ -288,13 +292,15 @@ async function readJsonBody(req, limit = MAX_BODY_BYTES) {
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > limit) throw new Error(`request body too large (limit ${Math.round(limit / 1024)}KB)`)
+    if (size > limit) throw Object.assign(new Error(`request body too large (limit ${Math.round(limit / 1024)}KB)`), { status: 413 })
     chunks.push(chunk)
   }
   const text = Buffer.concat(chunks).toString('utf8').trim()
   if (!text) return {}
   const parsed = JSON.parse(text)
-  if (parsed === null || typeof parsed !== 'object') throw new Error('request body must be a JSON object')
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw Object.assign(new Error('request body must be a JSON object'), { status: 400 })
+  }
   return parsed
 }
 
@@ -314,10 +320,85 @@ async function readBinaryBody(req, limit) {
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > limit) throw new Error(`上传文件超过 ${Math.round(limit / 1048576)}MB 上限`)
+    if (size > limit) throw Object.assign(new Error(`上传文件超过 ${Math.round(limit / 1048576)}MB 上限`), { status: 413 })
     chunks.push(chunk)
   }
   return Buffer.concat(chunks)
+}
+
+/**
+ * Read a file strictly inside `dir` with extension, symlink (`realpath`),
+ * regular-file and size checks, turning missing files into clean 404s.
+ *
+ * @param dir - allowed root directory.
+ * @param name - client-supplied leaf file name.
+ * @param options - `{ extensions?, maxBytes? }`.
+ * @returns `{ file, bytes }`.
+ */
+async function readSandboxedFile(dir, name, options = {}) {
+  const { extensions = null, maxBytes = MAX_READ_IMAGE_BYTES } = options
+  const file = safeJoin(dir, name)
+  if (Array.isArray(extensions) && extensions.length > 0) {
+    const ext = extname(file).toLowerCase()
+    if (!extensions.includes(ext)) {
+      throw Object.assign(new Error(`不支持的文件类型：${basename(file)}`), { status: 400 })
+    }
+  }
+  let info
+  try {
+    info = await stat(file)
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw Object.assign(new Error(`文件不存在：${basename(file)}`), { status: 404 })
+    throw error
+  }
+  if (!info.isFile()) throw Object.assign(new Error(`不是普通文件：${basename(file)}`), { status: 400 })
+  if (info.size > maxBytes) {
+    throw Object.assign(new Error(`文件超过 ${Math.round(maxBytes / 1048576)}MB 上限`), { status: 413 })
+  }
+  const realRoot = await realpath(dir).catch(() => dir)
+  const realFile = await realpath(file).catch(() => file)
+  if (!isWithin(realRoot, realFile)) {
+    throw Object.assign(new Error('文件解析后落在允许目录之外'), { status: 403 })
+  }
+  return { file: realFile, bytes: await readFile(realFile) }
+}
+
+/**
+ * Read an image for `nai_read_image` after verifying it is a regular file,
+ * within the size limit, and starts with PNG / WebP / JPEG magic bytes.
+ *
+ * @param filePath - resolved file path.
+ * @returns image bytes.
+ */
+async function readVerifiedImageFile(filePath) {
+  let info
+  try {
+    info = await stat(filePath)
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw Object.assign(new Error(`图片不存在：${filePath}`), { status: 404 })
+    throw error
+  }
+  if (!info.isFile()) throw Object.assign(new Error(`路径不是普通文件：${filePath}`), { status: 400 })
+  if (info.size === 0) throw Object.assign(new Error(`图片是空文件：${filePath}`), { status: 400 })
+  if (info.size > MAX_READ_IMAGE_BYTES) {
+    throw Object.assign(
+      new Error(`图片 ${(info.size / 1048576).toFixed(1)}MB，超过 ${Math.round(MAX_READ_IMAGE_BYTES / 1048576)}MB 上限`),
+      { status: 413 }
+    )
+  }
+  // Sniff the first 12 bytes before loading the whole file so arbitrary non-image
+  // files on disk are rejected without ever reading their contents.
+  const handle = await open(filePath, 'r')
+  const head = Buffer.alloc(12)
+  try {
+    const { bytesRead } = await handle.read(head, 0, 12, 0)
+    if (imageKind(head.subarray(0, bytesRead)) === null) {
+      throw Object.assign(new Error('文件不是 PNG / WebP / JPEG 图片（魔数不匹配）'), { status: 400 })
+    }
+  } finally {
+    await handle.close()
+  }
+  return readFile(filePath)
 }
 
 /** Extension forced from the sniffed MIME type, so a renamed file cannot lie. */
@@ -337,6 +418,7 @@ function safeSourceName(name) {
 
 /**
  * Choose a file name that does not overwrite an existing source image.
+ * Case-insensitive on Windows so `Photo.png` cannot clobber `photo.png`.
  * @param sourceDir - the source directory.
  * @param requested - the preferred name, extension included.
  * @returns the first free name.
@@ -344,9 +426,11 @@ function safeSourceName(name) {
 async function uniqueSourceName(sourceDir, requested) {
   const extension = extname(requested)
   const stem = requested.slice(0, requested.length - extension.length)
-  const taken = new Set(await readdir(sourceDir).catch(() => []))
+  const existing = await readdir(sourceDir).catch(() => [])
+  const ci = process.platform === 'win32'
+  const taken = new Set(ci ? existing.map((n) => n.toLowerCase()) : existing)
   let candidate = requested
-  for (let n = 1; taken.has(candidate); n += 1) candidate = `${stem}-${n}${extension}`
+  for (let n = 1; taken.has(ci ? candidate.toLowerCase() : candidate); n += 1) candidate = `${stem}-${n}${extension}`
   return candidate
 }
 
@@ -378,7 +462,42 @@ function decodeInlineImage(value, field) {
   if (bytes.length > MAX_SOURCE_BYTES) throw new Error(`${field} 超过 ${Math.round(MAX_SOURCE_BYTES / 1048576)}MB 上限`)
   const sniffed = sniffImage(bytes)
   if (sniffed === null) throw new Error(`${field} 不是 PNG/JPEG/WebP`)
+  if (sniffed.width !== null && sniffed.height !== null) {
+    if (sniffed.width > MAX_SOURCE_SIDE || sniffed.height > MAX_SOURCE_SIDE) {
+      throw new Error(`${field} ${sniffed.width}×${sniffed.height} 超过单边 ${MAX_SOURCE_SIDE}px 上限`)
+    }
+    if (sniffed.width * sniffed.height > MAX_SOURCE_PIXELS) {
+      throw new Error(
+        `${field} ${sniffed.width}×${sniffed.height} = ${(sniffed.width * sniffed.height).toLocaleString('en-US')} px，超过 NovelAI 的 ${MAX_SOURCE_PIXELS.toLocaleString('en-US')} px 上限`
+      )
+    }
+  }
   return { base64: raw, mime: sniffed.mime, width: sniffed.width, height: sniffed.height, bytes: bytes.length, name: field }
+}
+
+/**
+ * Resolve the overall request timeout in ms (`0` disables it).
+ * @param config - loaded configuration.
+ * @returns non-negative ms value.
+ */
+function totalTimeoutOf(config) {
+  const raw = parseOptionalNumber(config?.requestTimeoutMs)
+  return raw !== null && raw >= 0 ? Math.round(raw) : DEFAULT_TOTAL_TIMEOUT_MS
+}
+
+/**
+ * Pick a usable token from the key pool (preferring idle keys, falling back to
+ * any usable key or `tokenOf(config)`) for free/auxiliary endpoints like
+ * Director Tools and Vibe Transfer encoding.
+ */
+async function usableTokenOf(config) {
+  const activePool = poolFor(config)
+  const idle = typeof activePool.candidates === 'function' ? activePool.candidates() : []
+  if (idle[0]?.token) return idle[0].token
+  const anyUsable = [...activePool.keys.values()].find((row) => activePool.usable(row))
+  if (anyUsable?.token) return anyUsable.token
+  const fallback = await tokenOf(config)
+  return fallback || null
 }
 
 /**
@@ -408,20 +527,32 @@ function decodeInlineMask(value) {
 async function runDirectorTool(options) {
   const { from = 'gallery', name, type, prompt = null, emotion = null, defry = null, signal } = options
   if (!DIRECTOR_TYPES.includes(type)) {
-    throw new Error(`不支持的导演工具：${type}（可用：${DIRECTOR_TYPES.join(' / ')}）`)
+    throw Object.assign(new Error(`不支持的导演工具：${type}（可用：${DIRECTOR_TYPES.join(' / ')}）`), { status: 400 })
   }
   const config = await load()
   const directory = from === 'source' ? await sourceDirOf(config) : await outputDirOf(config)
-  const bytes = await readFile(safeJoin(directory, String(name ?? '')))
+  let bytes
+  try {
+    ;({ bytes } = await readSandboxedFile(directory, String(name ?? ''), {
+      extensions: from === 'source' ? SOURCE_EXTENSIONS : ['.png'],
+      maxBytes: MAX_SOURCE_BYTES
+    }))
+  } catch (err) {
+    if (err?.status === 404) throw Object.assign(new Error(`missing image: ${name}`), { status: 400 })
+    throw err
+  }
   const sniffed = sniffImage(bytes)
   if (sniffed === null || sniffed.width === null || sniffed.height === null) {
     throw new Error('导演工具：输入不是可识别的图片')
   }
+  const token = await usableTokenOf(config)
+  if (!token) throw Object.assign(new Error('没有可用的 NovelAI API Key。侧栏面板里添加，或导出 NAI_TOKEN。'), { status: 401 })
   const image = await augmentImage({
     baseUrl: config.baseUrl,
-    token: await tokenOf(config),
+    token,
     proxy: proxyFor(config),
     connectTimeoutMs: config.connectTimeoutMs,
+    totalTimeoutMs: totalTimeoutOf(config),
     signal,
     type,
     image: bytes,
@@ -551,8 +682,8 @@ function vibeList(args) {
     .filter((name) => name !== '')
     .slice(0, 3)
   if (files.length === 0) return []
-  const strength = Number.isFinite(Number(args?.vibe_strength)) ? Number(args.vibe_strength) : 0.6
-  const info = Number.isFinite(Number(args?.vibe_info)) ? Number(args.vibe_info) : 0.6
+  const strength = parseOptionalNumber(args?.vibe_strength) ?? 0.6
+  const info = parseOptionalNumber(args?.vibe_info) ?? 0.6
   return files.map((file) => ({ file, info, strength }))
 }
 
@@ -644,8 +775,10 @@ function workbenchOptions(body) {
   if (typeof body.replaceCharacterKeywords === 'boolean') out.replaceCharacterKeywords = body.replaceCharacterKeywords
   if (Object.prototype.hasOwnProperty.call(body, 'artistOverride')) out.artistOverride = body.artistOverride
   // The workbench picks its own artist entry rather than following the global one.
-  if (body.artistId !== undefined && body.artistId !== null && Number.isInteger(Number(body.artistId))) out.artistId = Number(body.artistId)
-  if (body.cfgRescale !== undefined && body.cfgRescale !== null) out.cfgRescale = Number(body.cfgRescale)
+  const artistId = optionalInt(body.artistId)
+  if (artistId !== null) out.artistId = artistId
+  const cfgRescale = parseOptionalNumber(body.cfgRescale)
+  if (cfgRescale !== null) out.cfgRescale = cfgRescale
   if (typeof body.noiseSchedule === 'string' && body.noiseSchedule !== '') out.noiseSchedule = body.noiseSchedule
   if (typeof body.variety === 'boolean') out.variety = body.variety
   if (typeof body.transparentBackground === 'boolean') out.transparentBackground = body.transparentBackground
@@ -683,8 +816,8 @@ function vibeRowsFromBody(raw) {
     if (name === '') continue
     out.push({
       file: name,
-      info: Number.isFinite(Number(row.info)) ? Number(row.info) : 0.6,
-      strength: Number.isFinite(Number(row.strength)) ? Number(row.strength) : 0.6
+      info: parseOptionalNumber(row.info) ?? 0.6,
+      strength: parseOptionalNumber(row.strength) ?? 0.6
     })
   }
   return out
@@ -752,12 +885,19 @@ async function statusPayload() {
   const activePool = poolFor(config)
   // The merged view: archive entries with the user's edits, plus 「我的画师串」.
   const artists = await loadArtists(config)
+  const installInfo = await detectInstallInfo(import.meta.dirname).catch(() => ({ version: '0.0.0' }))
   return {
     rowId: ROW_ID,
+    version: installInfo.version,
+    autoCheckUpdate: config.autoCheckUpdate !== false,
+    autoApplyUpdate: config.autoApplyUpdate === true,
+    updateMirror: String(config.updateMirror ?? ''),
     baseUrl: config.baseUrl,
     model: config.model,
-    /** Response format asked of the relay: zip | json | auto. */
-    decode: config.decode ?? 'zip',
+    /** Response format asked of the relay: json | zip | auto. */
+    decode: config.decode ?? 'json',
+    requestTimeoutMs: totalTimeoutOf(config),
+    useNewSharedTrial: config.useNewSharedTrial !== false,
     width: config.width,
     height: config.height,
     steps: config.steps,
@@ -864,8 +1004,8 @@ async function statusPayload() {
     llmModel: config.llmModel,
     llmMaxTokens: config.llmMaxTokens,
     writerRetries: config.writerRetries,
-    tokenSet: token.length > 0,
-    tokenSource: (process.env.NAI_TOKEN || '').trim() ? 'env' : token ? 'file' : 'none',
+    tokenSet: token.length > 0 || activePool.configured(),
+    tokenSource: (process.env.NAI_TOKEN || '').trim() ? 'env' : token || activePool.configured() ? 'file' : 'none',
     negativePrompt: config.negativePrompt,
     imageCount: images.length,
     libraries: libraries.length > 0 ? libraries : LIBRARIES.map((library) => ({ library, entries: 0 })),
@@ -953,43 +1093,58 @@ let poolSignature = ''
 function poolFor(config) {
   const envToken = (process.env.NAI_TOKEN ?? '').trim()
   const primary = envToken !== '' ? envToken : String(config.token ?? '')
-  const signature = [primary, ...(config.keys ?? []).map((entry) => `${entry.label}:${entry.token}:${entry.enabled}`)].join('|')
+  // Label edits do not alter key identity or routing, so exclude labels from
+  // the rebuild signature and sync them in-place without disrupting running jobs.
+  const signature = [primary, ...(config.keys ?? []).map((entry) => `${entry.id ?? ''}:${entry.token}:${entry.enabled !== false}`)].join('|')
   if (pool === null || signature !== poolSignature) {
+    if (pool !== null && pool.timer !== null) {
+      clearTimeout(pool.timer)
+      pool.timer = null
+    }
     pool = createPool({ token: primary, keys: config.keys ?? [] }, { call: renderOne })
     poolSignature = signature
+  } else {
+    for (const entry of config.keys ?? []) {
+      if (typeof entry?.id === 'string' && entry.id !== '' && typeof entry?.label === 'string' && entry.label.trim() !== '') {
+        try {
+          pool.updateKey(entry.id, { label: entry.label })
+        } catch {
+          // ignore if not present
+        }
+      }
+    }
   }
   return pool
 }
 
-/**
- * Rewrite the managed key list, folding the legacy single `token` in on the way.
- *
- * The panel addresses keys by id, and a bare `token` field has no id, so the
- * first key-management write migrates it into the list and clears the field.
- * After that every key is uniform, and `NAI_TOKEN` still overrides the primary
- * slot at pool-build time.
- *
- * @param mutate - receives a mutable copy of the key list and returns the new one.
- * @returns the stored list.
- */
+/** Serialize key-list mutations so rapid panel clicks cannot drop updates. */
+let keyMutationChain = Promise.resolve()
+
 async function persistKeys(mutate) {
-  const config = await load()
-  // The ids the panel already saw, indexed by token fingerprint. Without this a
-  // config written before ids existed would get fresh ones on the first write,
-  // and every click the user made against the old ids would miss.
-  const known = new Map(poolFor(config).list().map((key) => [key.fingerprint, key.id]))
-  const keys = (Array.isArray(config.keys) ? config.keys : []).map((key) => ({ ...key }))
-  const legacy = String(config.token ?? '').trim()
-  if (legacy !== '' && !keys.some((key) => fingerprintOf(key.token) === fingerprintOf(legacy))) {
-    keys.unshift({ label: '主 Key（原单一 token）', token: legacy, enabled: true })
-  }
-  for (const key of keys) {
-    if (typeof key.id === 'string' && key.id !== '') continue
-    key.id = known.get(fingerprintOf(key.token)) ?? randomUUID()
-  }
-  const next = mutate(keys)
-  await save({ keys: next, token: '' })
-  return next
+  const task = keyMutationChain.then(async () => {
+    const config = await load()
+    // The ids the panel already saw, indexed by token fingerprint. Without this a
+    // config written before ids existed would get fresh ones on the first write,
+    // and every click the user made against the old ids would miss.
+    const known = new Map(poolFor(config).list().map((key) => [key.fingerprint, key.id]))
+    const keys = (Array.isArray(config.keys) ? config.keys : []).map((key) => ({ ...key }))
+    const legacy = String(config.token ?? '').trim()
+    if (legacy !== '' && !keys.some((key) => fingerprintOf(key.token) === fingerprintOf(legacy))) {
+      keys.unshift({ label: '主 Key（原单一 token）', token: legacy, enabled: true })
+    }
+    for (const key of keys) {
+      if (typeof key.id === 'string' && key.id !== '') continue
+      key.id = known.get(fingerprintOf(key.token)) ?? randomUUID()
+    }
+    const next = mutate(keys)
+    await save({ keys: next, token: '' })
+    return next
+  })
+  keyMutationChain = task.then(
+    () => {},
+    () => {}
+  )
+  return task
 }
 
 /**
@@ -1152,8 +1307,10 @@ function findCharacterInDoc(doc, query) {
  * @returns a finite number.
  */
 function optionalNumber(value, fallback) {
-  if (value !== undefined && value !== null && value !== '' && Number.isFinite(Number(value))) return Number(value)
-  return Number.isFinite(Number(fallback)) ? Number(fallback) : 0
+  const parsed = parseOptionalNumber(value)
+  if (parsed !== null) return parsed
+  const fb = parseOptionalNumber(fallback)
+  return fb !== null ? fb : 0
 }
 
 /**
@@ -1189,11 +1346,7 @@ async function resolveVibes(options, config, sourceDir) {
   if (!Array.isArray(raw) || raw.length === 0) return []
   const model = options.model || null
   if (!model) throw new Error('氛围转移：需要先确定模型')
-  const pool = poolFor(config)
-  // Encode on an otherwise idle key so the free call does not queue behind a
-  // render. `candidates()` returns usable keys, least-recently-used first.
-  const idle = typeof pool.candidates === 'function' ? pool.candidates() : []
-  const token = idle[0]?.token ?? config.token ?? null
+  const token = await usableTokenOf(config)
   const proxy = proxyFor(config)
   const out = []
   // Read every local reference first, then check the credential. A caller that
@@ -1214,7 +1367,7 @@ async function resolveVibes(options, config, sourceDir) {
     const bytes = await readBaseImage({ root: sourceDir, filePath })
     loaded.push({ entry, bytes, filePath })
   }
-  if (loaded.length > 0 && !token) throw new Error('氛围转移：没有可用的 API Key')
+  if (loaded.length > 0 && !token) throw Object.assign(new Error('氛围转移：没有可用的 API Key'), { status: 401 })
   for (const { entry, bytes, filePath } of loaded) {
     const encoded = await encodeVibe({
       baseUrl: config.baseUrl,
@@ -1222,6 +1375,7 @@ async function resolveVibes(options, config, sourceDir) {
       proxy,
       signal: options.signal,
       connectTimeoutMs: config.connectTimeoutMs,
+      totalTimeoutMs: totalTimeoutOf(config),
       image: Buffer.from(bytes.base64, 'base64'),
       model,
       informationExtracted: entry.info
@@ -1353,9 +1507,9 @@ async function renderNow(options) {
   // only reached when the caller asked for it.
   const vibeRefs = await resolveVibes({ ...options, model }, config, sourceDir)
   // 解析得比用到它的地方早：UC 预设正文要按模型族选取，而负向在下面几十行就要组装完。
-  const ucPreset = Number.isFinite(Number(options.ucPreset)) ? Number(options.ucPreset) : config.ucPreset
+  const ucPreset = optionalNumber(options.ucPreset, config.ucPreset)
   const sampler = options.sampler || settings.sampler
-  const scale = Number.isFinite(Number(options.scale)) ? Number(options.scale) : settings.scale
+  const scale = optionalNumber(options.scale, settings.scale)
   let negativePrompt = options.negativePrompt ?? settings.negativePrompt
   // The page's own negatives belong in the negative prompt, never the positive —
   // but they are added only at the end (below), to the flat negative. The scene
@@ -1514,20 +1668,13 @@ async function renderNow(options) {
     variety: options.variety === undefined || options.variety === null ? config.variety === true : options.variety === true,
     transparent: transparentOn,
     smea: String(options.smea ?? config.smea ?? 'off'),
-    // 氛围转移: already-encoded tensors (see resolveVibes). `buildPayload` turns
-    // each into the three parallel reference_* arrays the API expects.
-    ...(vibeRefs.length === 0 ? {} : { vibes: vibeRefs }),
     // zip (smallest transfer) / json (nai-dbgen-style relay) / auto, from the
     // plugin's 「解码」 setting; generate() turns it into the Accept header.
     accept: acceptForDecode(config.decode),
     // Overall request deadline and the V5 shared-trial flag from the settings;
     // both are transport-level, so the sidecar must not treat them as prompt data.
-    requestTimeoutMs: Number(config.requestTimeoutMs) || 300000,
+    totalTimeoutMs: totalTimeoutOf(config),
     useNewSharedTrial: config.useNewSharedTrial !== false,
-    // Carried through the pool to `generate` so the panel can show how many
-    // bytes of the PNG have arrived. Not part of the request body, and stripped
-    // from the sidecar below.
-    ...(typeof options.onProgress === 'function' ? { onProgress: options.onProgress } : {}),
     // Only img2img/infill carry a base image; txt2img keeps the exact request
     // body it always sent (buildPayload defaults action to 'generate').
     ...(baseImage === null
@@ -1558,9 +1705,41 @@ async function renderNow(options) {
       prompt: promptedText
     })
   }
-  // `signal` cancels the render: a queued job leaves the queue, a running one has
-  // its NovelAI request torn down (the panel closing, or 取消出图).
-  const images = await Promise.all(Array.from({ length: nSamples }, () => activePool.enqueue({ ...job }, { signal: options.signal })))
+  // Dispatch each sample as its own job so multi-key pools render concurrently.
+  // Variants past the first clear any pinned seed (matching replayNow), progress
+  // counters are aggregated per sample, and `allSettled` persists any already-paid
+  // images even when one variant fails.
+  const sampleProgress = Array.from({ length: nSamples }, () => ({ received: 0, total: null }))
+  const makeSampleProgress = (index) =>
+    typeof options.onProgress !== 'function'
+      ? undefined
+      : (info) => {
+          sampleProgress[index].received = Number(info?.received) || 0
+          sampleProgress[index].total = info?.total === undefined || info?.total === null ? null : Number(info.total)
+          const received = sampleProgress.reduce((sum, row) => sum + row.received, 0)
+          const allKnown = sampleProgress.every((row) => row.total !== null)
+          const total = allKnown ? sampleProgress.reduce((sum, row) => sum + row.total, 0) : null
+          options.onProgress({ received, total, headers: info?.headers === true })
+        }
+  const settled = await Promise.allSettled(
+    Array.from({ length: nSamples }, (_, index) => {
+      const perJobProgress = makeSampleProgress(index)
+      return activePool.enqueue(
+        {
+          ...job,
+          ...(index > 0 ? { seed: null } : {}),
+          ...(perJobProgress ? { onProgress: perJobProgress } : {})
+        },
+        { signal: options.signal }
+      )
+    })
+  )
+  const images = settled.filter((row) => row.status === 'fulfilled').map((row) => row.value)
+  const failures = settled.filter((row) => row.status === 'rejected').map((row) => row.reason)
+  if (images.length === 0) throw failures[0]
+  if (failures.length > 0 && page !== null) {
+    page.notes = [...(page.notes ?? []), `本批 ${nSamples} 张中有 ${failures.length} 张失败，已保留成功的 ${images.length} 张（失败原因：${String(failures[0]?.message ?? failures[0]).slice(0, 120)}）`]
+  }
   // Never persist the base64 payloads: the sidecar is a reproducibility record,
   // and a 1.7 MB PNG becomes ~2.3 MB of base64 per job. A vibe tensor is ~65 KB
   // of base64 per reference, so it is reduced to the fact that it was used plus
@@ -1571,7 +1750,7 @@ async function renderNow(options) {
     mask: _mask,
     vibes: _vibes,
     onProgress: _onProgress,
-    requestTimeoutMs: _requestTimeoutMs,
+    totalTimeoutMs: _totalTimeoutMs,
     useNewSharedTrial: _useNewSharedTrial,
     ...recordable
   } = job
@@ -1706,9 +1885,9 @@ async function replayNow(options) {
   const width = legalAxis(pick(options.width, exact.width), config.width)
   const height = legalAxis(pick(options.height, exact.height), config.height)
   const steps = Math.min(50, Math.max(1, Number(pick(options.steps, exact.steps)) || config.steps))
-  const scale = Number(pick(options.scale, pick(exact.scale, config.scale)))
+  const scale = optionalNumber(pick(options.scale, exact.scale), config.scale)
   const sampler = String(pick(options.sampler, pick(exact.sampler, config.sampler)))
-  const seed = Number(pick(options.seed, exact.seed))
+  const seed = parseOptionalNumber(pick(options.seed, exact.seed))
   const nSamples = Math.min(Number(config.maxImagesPerCall) || 4, Math.max(1, Number(options.nSamples) || 1))
   const prompt = String(exact.prompt ?? '').trim()
   if (prompt === '' && !(Array.isArray(exact.characters) && exact.characters.length > 0)) throw new Error('这张图的记录里没有提示词')
@@ -1719,8 +1898,10 @@ async function replayNow(options) {
     centers: row?.center && typeof row.center === 'object' ? [row.center] : []
   }))
   const activePool = poolFor(config)
-  if (!activePool.configured()) throw new Error('没有可用的 NovelAI API Key。侧栏面板里添加，或导出 NAI_TOKEN。')
-  const pinned = Number.isFinite(seed) && seed > 0 ? Math.floor(seed) : null
+  if (!activePool.configured()) {
+    throw Object.assign(new Error('没有可用的 NovelAI API Key。侧栏面板里添加，或导出 NAI_TOKEN。'), { status: 401 })
+  }
+  const pinned = seed !== null && seed > 0 ? Math.floor(seed) : null
   const job = {
     prompt,
     negativePrompt,
@@ -1735,7 +1916,7 @@ async function replayNow(options) {
     sceneNegative: characters.length > 0 ? negativePrompt : null,
     // The UC preset text is already inside the recorded negative; the field only
     // labels the request, so the record's own hint is reused when present.
-    ucPreset: Number.isFinite(Number(exact.tagHintUcPreset)) ? Number(exact.tagHintUcPreset) : 4,
+    ucPreset: optionalInt(exact.tagHintUcPreset) ?? 4,
     nSamples: 1,
     seed: pinned,
     cfgRescale: exact.cfgRescale ?? 0,
@@ -1745,21 +1926,43 @@ async function replayNow(options) {
     smea: exact.smDyn === true ? 'smea_dyn' : exact.sm === true ? 'smea' : 'off',
     exact,
     accept: acceptForDecode(config.decode),
-    requestTimeoutMs: Number(config.requestTimeoutMs) || 300000,
-    useNewSharedTrial: config.useNewSharedTrial !== false,
-    ...(typeof options.onProgress === 'function' ? { onProgress: options.onProgress } : {})
+    totalTimeoutMs: totalTimeoutOf(config),
+    useNewSharedTrial: config.useNewSharedTrial !== false
   }
   if (options.trace !== null && typeof options.trace === 'object') {
     Object.assign(options.trace, { model, width, height, steps, nSamples, characters: characters.length, artistId: -1, artistName: null, seed: pinned, prompt, replay: true })
   }
-  // Variants after the first get a fresh seed: four copies of one pinned seed
-  // would be four identical images.
-  const images = await Promise.all(
-    Array.from({ length: nSamples }, (_, index) =>
-      activePool.enqueue({ ...job, ...(index > 0 ? { seed: null } : {}) }, { signal: options.signal })
-    )
+  // Variants after the first get a fresh seed; aggregate per-sample progress and
+  // keep any already-paid images if one variant fails.
+  const sampleProgress = Array.from({ length: nSamples }, () => ({ received: 0, total: null }))
+  const makeSampleProgress = (index) =>
+    typeof options.onProgress !== 'function'
+      ? undefined
+      : (info) => {
+          sampleProgress[index].received = Number(info?.received) || 0
+          sampleProgress[index].total = info?.total === undefined || info?.total === null ? null : Number(info.total)
+          const received = sampleProgress.reduce((sum, row) => sum + row.received, 0)
+          const allKnown = sampleProgress.every((row) => row.total !== null)
+          const total = allKnown ? sampleProgress.reduce((sum, row) => sum + row.total, 0) : null
+          options.onProgress({ received, total, headers: info?.headers === true })
+        }
+  const settled = await Promise.allSettled(
+    Array.from({ length: nSamples }, (_, index) => {
+      const perJobProgress = makeSampleProgress(index)
+      return activePool.enqueue(
+        {
+          ...job,
+          ...(index > 0 ? { seed: null } : {}),
+          ...(perJobProgress ? { onProgress: perJobProgress } : {})
+        },
+        { signal: options.signal }
+      )
+    })
   )
-  const { onProgress: _onProgress, requestTimeoutMs: _timeout, useNewSharedTrial: _trial, exact: _exact, ...recordable } = job
+  const images = settled.filter((row) => row.status === 'fulfilled').map((row) => row.value)
+  const failures = settled.filter((row) => row.status === 'rejected').map((row) => row.reason)
+  if (images.length === 0) throw failures[0]
+  const { onProgress: _onProgress, totalTimeoutMs: _timeout, useNewSharedTrial: _trial, exact: _exact, ...recordable } = job
   const request = {
     ...recordable,
     nSamples,
@@ -1937,9 +2140,11 @@ async function buildDshGoData(options = {}) {
  * several conversations at once and each must keep its own draft.
  */
 const studioStates = new Map()
+const MAX_STUDIO_STATES = 64
 
 /**
  * The state bucket for one conversation.
+ * Bounded so abandoned sessions cannot leak caches indefinitely.
  * @param sessionId - `scope.sessionId`, possibly absent in a bare host.
  * @returns the mutable bucket.
  */
@@ -1947,6 +2152,14 @@ function studioStateOf(sessionId) {
   const key = String(sessionId ?? 'default')
   let state = studioStates.get(key)
   if (state === undefined) {
+    if (studioStates.size >= MAX_STUDIO_STATES) {
+      for (const [oldKey, oldState] of studioStates) {
+        if (oldState.job?.status === 'running' || oldState.editJob?.status === 'running' || oldState.writer?.status === 'running') continue
+        oldState.cache?.cancelThumbs?.()
+        studioStates.delete(oldKey)
+        if (studioStates.size < MAX_STUDIO_STATES) break
+      }
+    }
     state = {
       form: null,
       job: null,
@@ -2004,7 +2217,7 @@ async function loadStudioCache(config) {
   const outputDir = await outputDirOf(config)
   const sourceDir = await sourceDirOf(config)
   const [galleryFiles, sourceFiles, artists, characterDoc] = await Promise.all([
-    gallery(outputDir, 24).catch(() => []),
+    gallery(outputDir, 74).catch(() => []),
     sourceListing(sourceDir, 24).catch(() => []),
     loadArtists(config).catch(() => ({ entries: [] })),
     loadCharacters().catch(() => ({ characters: [], groups: [] }))
@@ -2016,12 +2229,14 @@ async function loadStudioCache(config) {
   const characterThumbs = new Map()
   const full = await fullIndex().catch(() => new Map())
   const shotThumbs = new Map()
+  let cancelled = false
   // Filled in the background: the first open of the panel must paint the form
   // immediately, and generating sixteen WebPs takes seconds on a phone. The 1 s
   // tick picks the pictures up as they appear. The delay keeps the very first two
   // ticks cheap, so the form is on screen before the encoder starts working.
-  setTimeout(() => { void (async () => {
+  const thumbTimer = setTimeout(() => { void (async () => {
     for (const row of characterDoc.characters ?? []) {
+      if (cancelled) return
       const ref = await thumbRef(characterCoverFile(row.id), `char-${row.id}`).catch(() => null)
       if (ref !== null) characterThumbs.set(row.id, ref)
     }
@@ -2034,19 +2249,27 @@ async function loadStudioCache(config) {
       .filter((row) => !full.has(row.name))
       .slice(0, 4)
     for (const row of missing) {
+      if (cancelled) return
       const ref = await fullRef(join(outputDir, row.name), row.name).catch(() => null)
       if (ref !== null) full.set(row.name, ref)
     }
     for (const row of galleryFiles.slice(0, 24)) {
+      if (cancelled) return
       const ref = await thumbRef(join(outputDir, row.name), `shot-${row.name}`).catch(() => null)
       if (ref !== null) shotThumbs.set(row.name, ref)
     }
   })() }, 1200)
+  if (typeof thumbTimer.unref === 'function') thumbTimer.unref()
   return {
+    outputDir,
     gallery: galleryFiles,
     characterThumbs,
     shotThumbs,
     full,
+    cancelThumbs: () => {
+      cancelled = true
+      clearTimeout(thumbTimer)
+    },
     sources: sourceFiles,
     artists: artists.entries ?? [],
     // The character library lives here too: the 5-tab panel dropped the old
@@ -2252,7 +2475,7 @@ function studioSnapshot(state, config) {
     moreItems: cache.gallery.slice(24, 74).map((row) => ({
       title: String(row.name ?? ''),
       subtitle: formatBytes(Number(row.bytes) || 0),
-      action: { id: 'copyFile', args: { path: join(config.outputDir, String(row.name ?? '')) } }
+      action: { id: 'copyFile', args: { path: join(cache.outputDir ?? config.outputDir, String(row.name ?? '')) } }
     })),
     galleryItems: cache.gallery
       .filter((row) => !galleryOk || cache.shotThumbs?.has(row.name) !== true)
@@ -2260,7 +2483,7 @@ function studioSnapshot(state, config) {
       .map((row) => ({
         title: String(row.name ?? ''),
         subtitle: formatBytes(Number(row.bytes) || 0),
-        action: { id: 'copyFile', args: { path: join(config.outputDir, String(row.name ?? '')) } }
+        action: { id: 'copyFile', args: { path: join(cache.outputDir ?? config.outputDir, String(row.name ?? '')) } }
       })),
     lib: { query: String(state.lib?.query ?? '') },
     libItems: cache.libItems,
@@ -2270,27 +2493,6 @@ function studioSnapshot(state, config) {
     doctorText: state.doctorText,
     keysText: keySummary === null ? 'Key 池：未知' : `Key 池：${keySummary.keyCount} 个（可用 ${keySummary.usableKeyCount}）`
   }
-}
-
-/**
- * The Danbooru tags that carry a character's look.
- *
- * `fixedFeatures` is written as a Chinese description plus a final
- * `外观标签：<tags>` line; that line is what a render actually reads. Entries
- * written before that convention fall back to their keyword list.
- *
- * @param row - one character from `characters.json`.
- * @returns a comma-separated tag string.
- */
-function characterTags(row) {
-  const lines = String(row?.fixedFeatures ?? '').split('\n').map((line) => line.trim())
-  const tagged = lines.find((line) => line.startsWith('外观标签'))
-  if (tagged !== undefined) {
-    const value = tagged.replace(/^外观标签\s*[:：]\s*/, '').trim()
-    if (value !== '') return value
-  }
-  const keywords = Array.isArray(row?.keywords) ? row.keywords : []
-  return (keywords.length > 0 ? keywords : [String(row?.name ?? '')]).join(', ')
 }
 
 /**
@@ -2430,7 +2632,7 @@ export function apply(ctx) {
         presentationMeta: toolCard((_args, value) => generateView(value))
       },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const { files, request, weight, concurrency, artist, block, artistWeight, logId } = await renderLogged('tool:generate', {
           prompt: args.prompt,
           negativePrompt: args.negative_prompt,
@@ -2451,7 +2653,8 @@ export function apply(ctx) {
           qualityToggle: args.quality_toggle,
           // 氛围转移: names stay names here; renderNow reads and encodes them
           // once the model is known.
-          ...(vibeList(args).length === 0 ? {} : { vibes: vibeList(args) })
+          ...(vibeList(args).length === 0 ? {} : { vibes: vibeList(args) }),
+          signal: exec.signal
         })
         const lines = files.map((file, index) => {
           const bits = [`${file.bytes} 字节`]
@@ -2530,7 +2733,7 @@ export function apply(ctx) {
         render: textRender((value) => (typeof value === 'string' ? value : (value?.text ?? '')))
       },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const raw = String(args.path ?? '').trim()
         if (raw === '') throw new Error('path is required')
         let file = raw
@@ -2538,7 +2741,7 @@ export function apply(ctx) {
           const config = await load()
           file = safeJoin(await outputDirOf(config), raw)
         }
-        const meta = readNaiImage(await readFile(file))
+        const meta = readNaiImage(await readVerifiedImageFile(file))
         if (!meta.ok) return { text: `读不出参数：${meta.reason}`, ok: false }
         const p = meta.params
         const ORIGIN_LABEL = { text: 'PNG 文本块', stealth: 'PNG alpha 通道隐写', exif: 'EXIF 元数据' }
@@ -2549,18 +2752,19 @@ export function apply(ctx) {
             (p.skipCfgAboveSigma !== null ? ` · variety(skip_cfg_above_sigma ${p.skipCfgAboveSigma.toFixed(2)})` : ''),
           `正向（场景）：${meta.caption.base}`,
           ...meta.caption.characters.map(
-            (row) => `${row.name}${row.center ? ` @(${row.center.x},${row.center.y})` : ''}：${row.positive}${row.negative ? `\\n  UC：${row.negative}` : ''}`
+            (row) => `${row.name}${row.center ? ` @(${row.center.x},${row.center.y})` : ''}：${row.positive}${row.negative ? `\n  UC：${row.negative}` : ''}`
           ),
           `负向：${meta.caption.baseNegative}`,
           ...meta.notes.map((note) => `⚠ ${note}`)
         ]
-        if (args.replay !== true) return { text: summary.join('\\n'), ok: true, meta }
+        if (args.replay !== true) return { text: summary.join('\n'), ok: true, meta }
         const { files, request, weight } = await renderLogged('tool:replay', {
           prompt: meta.replay.prompt,
           exact: meta.replay,
           replayFrom: basename(file),
           ...(Number.isInteger(args.seed) ? { seed: args.seed } : {}),
-          nSamples: args.n_samples
+          nSamples: args.n_samples,
+          signal: exec.signal
         })
         const text = [
           ...summary,
@@ -2569,8 +2773,8 @@ export function apply(ctx) {
           ...files.map((row) => `${row.file}  seed ${row.seed}`),
           '',
           '在回复里内联显示：',
-          files.map((row) => `![复现](${row.file})`).join('\\n')
-        ].join('\\n')
+          files.map((row) => `![复现](${row.file})`).join('\n')
+        ].join('\n')
         return { text, ok: true, meta, files, request }
       }
     })
@@ -2616,15 +2820,15 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         if (args.width === undefined || args.height === undefined) {
           throw new Error('nai_img2img 必须显式指定 width 与 height（不跟随底图尺寸）。')
         }
         // Clamp here, not only in buildPayload: `request` is what the tool
         // reports back and what the sidecar records, and it must state the value
         // that was actually sent rather than the one the caller typed.
-        const strength = Math.min(0.99, Math.max(0.01, Number(args.strength ?? 0.5)))
-        const noise = Math.min(0.99, Math.max(0, Number(args.noise ?? 0)))
+        const strength = Math.min(0.99, Math.max(0.01, optionalNumber(args.strength, 0.5)))
+        const noise = Math.min(0.99, Math.max(0, optionalNumber(args.noise, 0)))
         const result = await renderLogged('tool:img2img', {
           prompt: args.prompt,
           negativePrompt: args.negative_prompt,
@@ -2640,7 +2844,8 @@ export function apply(ctx) {
           qualityToggle: args.quality_toggle,
           sourceImage: args.source_image,
           strength,
-          noise
+          noise,
+          signal: exec.signal
         })
         const { files, request, weight, concurrency, source } = result
         const free = insideFreeBand({
@@ -2716,13 +2921,13 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const config = await load()
         const sourceDir = await sourceDirOf(config)
         const image = await readBaseImage({ root: sourceDir, filePath: args.source_image })
         const mask = await readBaseImage({ root: sourceDir, filePath: args.mask_image })
         if (mask.mime !== 'image/png') throw new Error('mask_image 必须是 PNG（alpha 通道标记重绘区）')
-        const strength = Math.min(1, Math.max(0, Number(args.inpaint_strength ?? 1)))
+        const strength = Math.min(1, Math.max(0, optionalNumber(args.inpaint_strength, 1)))
         const result = await renderLogged('tool:inpaint', {
           prompt: args.prompt,
           negativePrompt: args.negative_prompt,
@@ -2739,7 +2944,8 @@ export function apply(ctx) {
           inlineImage: image,
           inlineMask: mask,
           addOriginalImage: args.add_original_image !== false,
-          inpaintStrength: strength
+          inpaintStrength: strength,
+          signal: exec.signal
         })
         const request = result.request
         const free = insideFreeBand({
@@ -2789,7 +2995,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const files = await runDirectorTool({
           from: args.from === 'source' ? 'source' : 'gallery',
           name: String(args.image ?? ''),
@@ -2829,7 +3035,7 @@ export function apply(ctx) {
         presentationMeta: toolCard((_args, value) => estimateView(value))
       },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const config = await load()
         const width = legalAxis(args.width, config.width)
         const height = legalAxis(args.height, config.height)
@@ -2871,7 +3077,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const config = await load()
         return digest(
           await lookup(args.query, {
@@ -2897,7 +3103,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const config = await load()
         const result = await resolveCharacter(args.name, {
           libraryDir: config.libraryDir,
@@ -2917,7 +3123,7 @@ export function apply(ctx) {
       parameters: {},
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(_args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const config = await load()
         const result = await rebuildIndex({ sourceDir: config.librarySourceDir, libraryDir: config.libraryDir })
         const written = result.written.map((row) => `${row.library}  ←  ${row.source}   ${row.entries} 条`)
@@ -2945,13 +3151,18 @@ export function apply(ctx) {
       parameters: {},
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(_args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const status = await statusPayload()
         const pool = status.keySummary
         return [
           `底座：${status.baseUrl}   模型：${status.model}`,
           `尺寸：${status.width}×${status.height}   步数：${status.steps}   引导：${status.scale}   采样器：${status.sampler}`,
-          `代理：${status.proxy ?? '直连'}${status.proxySetting === '' ? '（自动跟随系统）' : '（面板指定）'}`,
+          `代理：${status.proxy ?? '直连'}${(() => {
+            const p = String(status.proxySetting ?? '').trim().toLowerCase()
+            if (p === '' || p === 'off' || p === 'none' || p === 'direct') return '（直连）'
+            if (p === 'auto' || p === 'system') return '（跟随系统代理）'
+            return '（面板指定）'
+          })()}`,
           `Key 池：${pool.keyCount} 个（可用 ${pool.usableKeyCount}，空闲 ${pool.availableKeyCount}）　并发度 ${pool.concurrency}` +
             (pool.problemKeyCount > 0 ? `　⚠ ${pool.problemKeyCount} 个待处理` : ''),
           `画师串：已导入 ${status.artistCount} 条　当前：${status.artistName ?? '未选择'}`,
@@ -2985,7 +3196,7 @@ export function apply(ctx) {
         presentationMeta: toolCard((_args, value) => probeView(value))
       },
       async execute(_args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const result = await probeNow({ signal: exec.signal })
         const lines = [
           `${result.ok ? '✅' : '❌'} ${result.detail}`,
@@ -3037,7 +3248,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const action = String(args.action ?? 'list').toLowerCase()
         const describePool = async () => {
           const config = await load()
@@ -3107,7 +3318,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const config = await load()
         // The merged view: the archive with the user's edits, plus 「我的画师串」.
         const index = await loadArtists(config)
@@ -3179,7 +3390,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const config = await load()
         const name = String(args.name ?? '').trim()
         if (name === '') return '没有名称，画师串没有保存。请给一个名称，例如「厚涂电影感 · 自调」。'
@@ -3239,7 +3450,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const config = await load()
         const result = await writePrompt(ctx, {
           naturalLanguage: String(args.natural_language ?? '').trim(),
@@ -3292,7 +3503,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const doc = await loadCharacters()
         const query = args.character === undefined || args.character === null ? '' : String(args.character).trim()
         const found = query === '' ? null : findCharacterInDoc(doc, query)
@@ -3348,7 +3559,7 @@ export function apply(ctx) {
       parameters: {},
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(_args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         return formatDoctor(await doctorReport())
       }
     })
@@ -3385,7 +3596,7 @@ export function apply(ctx) {
           type: 'string',
           enum: ['zip', 'json', 'auto'],
           description:
-            'Response format asked of the relay. zip (default) is the smallest transfer; json mirrors nai-dbgen\'s 「解码: 自动」 and asks for a base64 JSON envelope; auto sends Accept: */* and decodes whatever comes back.'
+            'Response format asked of the relay. json (default) mirrors nai-dbgen\'s 「解码: 自动」 and asks for a base64 JSON envelope; zip is the smallest transfer; auto sends Accept: */* and decodes whatever comes back.'
         },
         request_timeout_ms: {
           type: 'integer',
@@ -3426,7 +3637,7 @@ export function apply(ctx) {
       },
       output: { schema: { type: 'string' }, render: textRender((value) => value) },
       async execute(args, exec) {
-        exec.signal.throwIfAborted()
+        exec?.signal?.throwIfAborted?.()
         const patch = {}
         const map = {
           token: 'token',
@@ -3477,6 +3688,7 @@ export function apply(ctx) {
   const handler = async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (!url.pathname.startsWith(API_PREFIX)) return sendJson(res, 404, { error: 'unknown route' })
       const route = url.pathname.slice(API_PREFIX.length) || '/'
       const method = (req.method ?? 'GET').toUpperCase()
 
@@ -3485,12 +3697,15 @@ export function apply(ctx) {
       if (method === 'GET' && route === '/config') {
         const config = await load()
         const token = await tokenOf(config)
-        // The token is never echoed back; only its origin.
-        const { token: _omitted, ...rest } = config
+        const activePool = poolFor(config)
+        // Neither the legacy `token` nor the managed `keys[].token` values ever
+        // leave this process: return the sanitized pool projection instead.
+        const { token: _omitted, keys: _keys, ...rest } = config
         return sendJson(res, 200, {
           ...rest,
-          tokenSet: token.length > 0,
-          tokenSource: (process.env.NAI_TOKEN || '').trim() ? 'env' : token ? 'file' : 'none'
+          keys: activePool.list(),
+          tokenSet: token.length > 0 || activePool.configured(),
+          tokenSource: (process.env.NAI_TOKEN || '').trim() ? 'env' : token || activePool.configured() ? 'file' : 'none'
         })
       }
 
@@ -3540,7 +3755,10 @@ export function apply(ctx) {
           'variety',
           'connectTimeoutMs',
           'transparentBackground',
-          'smea'
+          'smea',
+          'autoCheckUpdate',
+          'autoApplyUpdate',
+          'updateMirror'
         ]
         const patch = {}
         for (const key of allowed) if (body[key] !== undefined) patch[key] = body[key]
@@ -3601,7 +3819,7 @@ export function apply(ctx) {
         // One probe per key, in parallel, outside the render queue: a verify is a
         // report on each key, not work that can be moved elsewhere, and it must
         // not wait behind a render.
-        await verifyKeys(activePool)
+        await verifyKeys(activePool, disconnectSignal(res))
         return sendJson(res, 200, { ok: true, keys: activePool.list(), summary: activePool.healthSummary() })
       }
 
@@ -3663,13 +3881,8 @@ export function apply(ctx) {
           toolCall,
           tool: toolCall ? CAPTION_TOOL : null,
           argon,
-          system: rendered
-            .filter((segment) => segment.role === 'system')
-            .map((segment) => segment.content)
-            .join(String.fromCharCode(10, 10)),
-          messages: rendered
-            .filter((segment) => segment.role !== 'system')
-            .map((segment) => ({ role: segment.role, content: segment.content }))
+          system: systemText,
+          messages: conversation
         })
       }
 
@@ -4132,7 +4345,7 @@ export function apply(ctx) {
         const config = await load()
         const outputDir = await outputDirOf(config)
         const limit = Number(url.searchParams.get('limit')) || 120
-        const offset = Number(url.searchParams.get('offset')) || 0
+        const offset = Math.max(0, Math.floor(parseOptionalNumber(url.searchParams.get('offset')) ?? 0))
         const page = await listImages(outputDir, { limit, offset, extensions: ['.png'] })
         return sendJson(res, 200, {
           outputDir,
@@ -4176,20 +4389,22 @@ export function apply(ctx) {
       // Keep the newest N renders and delete the rest (`keep: 0` = all).
       if (method === 'POST' && route === '/gallery/trim') {
         const body = await readJsonBody(req)
-        const keep = Number(body.keep)
-        if (!Number.isInteger(keep) || keep < 0) return sendJson(res, 400, { error: 'keep 必须是 ≥ 0 的整数' })
+        const keep = optionalInt(body.keep)
+        if (keep === null || keep < 0) return sendJson(res, 400, { error: 'keep 必须是 ≥ 0 的整数' })
         const config = await load()
         const outputDir = await outputDirOf(config)
         const all = await listImages(outputDir, { limit: Number.MAX_SAFE_INTEGER, extensions: ['.png'], all: true })
-        const result = await deleteRenders(outputDir, all.files.slice(keep).map((row) => row.name))
+        const own = all.files.filter((row) => RENDER_NAME.test(row.name))
+        const result = await deleteRenders(outputDir, own.slice(keep).map((row) => row.name))
         return sendJson(res, 200, { ok: true, deleted: result.deleted.length })
       }
 
       if (method === 'GET' && route === '/file') {
         const config = await load()
         const outputDir = await outputDirOf(config)
-        const file = safeJoin(outputDir, url.searchParams.get('name'))
-        const bytes = await readFile(file)
+        const { file, bytes } = await readSandboxedFile(outputDir, url.searchParams.get('name'), {
+          extensions: ['.png']
+        })
         const headers = {
           'Content-Type': 'image/png',
           'Cache-Control': 'no-store',
@@ -4210,7 +4425,7 @@ export function apply(ctx) {
         const config = await load()
         const sourceDir = await sourceDirOf(config)
         const limit = Number(url.searchParams.get('limit')) || 120
-        const offset = Number(url.searchParams.get('offset')) || 0
+        const offset = Math.max(0, Math.floor(parseOptionalNumber(url.searchParams.get('offset')) ?? 0))
         const page = await listImages(sourceDir, { limit, offset, extensions: SOURCE_EXTENSIONS })
         return sendJson(res, 200, {
           sourceDir,
@@ -4221,15 +4436,16 @@ export function apply(ctx) {
         })
       }
 
-      // A preview of the selected base image. `safeJoin` is reused rather than a
-      // second path check: the name still arrives from the browser, and one
-      // boundary implementation is easier to trust than two.
+      // A preview of the selected base image. `readSandboxedFile` enforces
+      // extension, symlink and size checks, turning missing files into 404.
       if (method === 'GET' && route === '/source-file') {
         const config = await load()
         const sourceDir = await sourceDirOf(config)
-        const file = safeJoin(sourceDir, url.searchParams.get('name'))
-        const bytes = await readFile(file)
-        const extension = file.slice(file.lastIndexOf('.')).toLowerCase()
+        const { file, bytes } = await readSandboxedFile(sourceDir, url.searchParams.get('name'), {
+          extensions: SOURCE_EXTENSIONS,
+          maxBytes: MAX_SOURCE_BYTES
+        })
+        const extension = extname(file).toLowerCase()
         const mime = extension === '.png' ? 'image/png' : extension === '.webp' ? 'image/webp' : 'image/jpeg'
         res.writeHead(200, {
           'Content-Type': mime,
@@ -4404,16 +4620,16 @@ export function apply(ctx) {
             nSamples: body.nSamples,
             model: body.model,
             sampler: body.sampler,
-            scale: body.scale === undefined ? undefined : Number(body.scale),
-            ucPreset: body.ucPreset === undefined ? undefined : Number(body.ucPreset),
+            scale: parseOptionalNumber(body.scale) ?? undefined,
+            ucPreset: parseOptionalNumber(body.ucPreset) ?? undefined,
             qualityToggle: body.qualityToggle,
             // 「按原图参数复现」: the record read by /png-meta, sent back verbatim.
             ...(body.exact !== null && typeof body.exact === 'object' && !Array.isArray(body.exact)
               ? { exact: body.exact, replayFrom: typeof body.replayFrom === 'string' ? body.replayFrom.slice(0, 200) : '' }
               : {}),
             sourceImage,
-            strength: body.strength === undefined ? undefined : Number(body.strength),
-            noise: body.noise === undefined ? undefined : Number(body.noise),
+            strength: parseOptionalNumber(body.strength) ?? undefined,
+            noise: parseOptionalNumber(body.noise) ?? undefined,
             ...(tracker === null ? {} : { progress: tracker.entry, onProgress: tracker.onProgress }),
             signal: disconnectSignal(res)
           })
@@ -4434,10 +4650,11 @@ export function apply(ctx) {
           const config = await load()
           const outputDir = await outputDirOf(config)
           const name = url.searchParams.get('name')
-          png = await readFile(safeJoin(outputDir, name))
+          const read = await readSandboxedFile(outputDir, name, { extensions: SOURCE_EXTENSIONS })
+          png = read.bytes
           label = String(name ?? '')
         } else {
-          png = await readBinaryBody(req, 32 * 1024 * 1024)
+          png = await readBinaryBody(req, MAX_READ_IMAGE_BYTES)
           label = String(url.searchParams.get('name') ?? '').slice(0, 200)
         }
         const meta = readNaiImage(png)
@@ -4520,13 +4737,13 @@ export function apply(ctx) {
           nSamples: body.nSamples,
           model,
           sampler: body.sampler,
-          scale: body.scale === undefined ? undefined : Number(body.scale),
-          ucPreset: body.ucPreset === undefined ? undefined : Number(body.ucPreset),
+          scale: parseOptionalNumber(body.scale) ?? undefined,
+          ucPreset: parseOptionalNumber(body.ucPreset) ?? undefined,
           qualityToggle: body.qualityToggle,
           inlineImage: image,
           inlineMask: mask,
           addOriginalImage: body.addOriginalImage !== false,
-          inpaintStrength: body.inpaintStrength === undefined ? undefined : Number(body.inpaintStrength),
+          inpaintStrength: parseOptionalNumber(body.inpaintStrength) ?? undefined,
           signal: disconnectSignal(res)
         })
         return sendJson(res, 200, {
@@ -4541,6 +4758,80 @@ export function apply(ctx) {
           // E.g. V5 Curated has no inpainting model, so V5 Full's was used.
           notes: inpainting.note === '' ? [] : [inpainting.note],
           logId: result.logId
+        })
+      }
+
+      // ------------------------------------------------------ about & update --
+      if (method === 'GET' && route === '/about') {
+        const config = await load()
+        return sendJson(res, 200, await getAboutInfo({ packageRoot: import.meta.dirname, config }))
+      }
+
+      if (method === 'GET' && route === '/update/status') {
+        const config = await load()
+        return sendJson(res, 200, {
+          job: getUpdateJob(),
+          about: await getAboutInfo({ packageRoot: import.meta.dirname, config })
+        })
+      }
+
+      if (method === 'POST' && route === '/update/check') {
+        const body = await readJsonBody(req).catch(() => ({}))
+        const config = await load()
+        const about = await checkForUpdates({
+          packageRoot: import.meta.dirname,
+          config,
+          proxy: proxyFor(config),
+          force: body.force !== false,
+          signal: disconnectSignal(res)
+        })
+        return sendJson(res, 200, { ok: true, about })
+      }
+
+      if (method === 'POST' && route === '/update/apply') {
+        const body = await readJsonBody(req).catch(() => ({}))
+        const config = await load()
+        const jobPromise = applyUpdate({
+          packageRoot: import.meta.dirname,
+          config,
+          proxy: proxyFor(config),
+          mirror: typeof body.mirror === 'string' ? body.mirror : config.updateMirror,
+          allowDirty: body.allowDirty === true
+        })
+        if (body.wait === true) {
+          const about = await jobPromise
+          return sendJson(res, 200, { ok: true, about })
+        }
+        jobPromise.catch(() => {})
+        return sendJson(res, 202, { ok: true, started: true, job: getUpdateJob() })
+      }
+
+      if (method === 'GET' && route === '/diagnostics') {
+        const config = await load()
+        const activePool = poolFor(config)
+        const [about, doctor] = await Promise.all([
+          getAboutInfo({ packageRoot: import.meta.dirname, config }),
+          doctorReport().catch((err) => ({ ok: false, error: String(err?.message ?? err), checks: [] }))
+        ])
+        const { token: _t, keys: _k, ...safeConfig } = config
+        return sendJson(res, 200, {
+          generatedAt: new Date().toISOString(),
+          plugin: {
+            name: about.name,
+            version: about.version,
+            installMode: about.installMode,
+            git: about.git,
+            nodeVersion: about.nodeVersion,
+            platform: about.platform,
+            arch: about.arch
+          },
+          config: safeConfig,
+          keySummary: activePool.healthSummary(),
+          doctor: {
+            ok: doctor.ok === true,
+            passed: (doctor.checks ?? []).filter((c) => c.ok).length,
+            failed: (doctor.checks ?? []).filter((c) => !c.ok)
+          }
         })
       }
 
@@ -4574,6 +4865,15 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: API_PREFIX, handler }), `${ROW_ID}: api`)
+  ctx.effect(
+    () =>
+      startAutoUpdateTimer({
+        packageRoot: import.meta.dirname,
+        getConfig: load,
+        getProxy: proxyFor
+      }),
+    `${ROW_ID}: auto-update`
+  )
 
   // ------------------------------------------------------------- dsh-go ------
   // Native Android slots. `dshGo` exists only on a host that runs the dsh-go
@@ -4602,8 +4902,11 @@ export function apply(ctx) {
       data: (scope, emit, caps) => {
         const state = studioStateOf(scope?.sessionId)
         let alive = true
+        let pushing = false
         let lastKey = ''
         const push = async () => {
+          if (pushing || !alive) return
+          pushing = true
           try {
             const config = await load()
             // What this app version can draw decides whether pictures are cards or
@@ -4622,7 +4925,8 @@ export function apply(ctx) {
                 hasImage: Array.isArray(caps?.components) && caps.components.includes('image')
               })
             }
-            if (state.form === null) state.form = studioFormDefaults(config)
+            const defaults = studioFormDefaults(config)
+            state.form = state.form === null ? defaults : { ...defaults, ...state.form }
             if (state.cache === null) state.cache = await loadStudioCache(config)
             const snapshot = studioSnapshot(state, config)
             const key = JSON.stringify(snapshot)
@@ -4632,13 +4936,17 @@ export function apply(ctx) {
             }
           } catch (failure) {
             if (alive) emit({ jobText: String(failure?.message ?? failure) })
+          } finally {
+            pushing = false
           }
         }
         push()
         const timer = setInterval(push, 1000)
+        if (typeof timer.unref === 'function') timer.unref()
         return () => {
           alive = false
           clearInterval(timer)
+          state.cache?.cancelThumbs?.()
         }
       },
       actions: {
@@ -4818,13 +5126,17 @@ export function apply(ctx) {
           if (state.form === null) state.form = studioFormDefaults(config)
           if (state.editJob?.status === 'running') return { toast: '正在运行' }
           if (String(state.edit.source ?? '') === '') return { toast: '先选源图' }
+          const prompt = state.edit.tool === 'img2img'
+            ? String(state.edit.prompt ?? '').trim() || String(state.form.prompt ?? '').trim()
+            : ''
+          if (state.edit.tool === 'img2img' && prompt === '') return { toast: '先写提示词' }
           const controller = new AbortController()
           const job = { status: 'running', startedAt: Date.now(), files: [], error: '', tool: state.edit.tool, controller }
           state.editJob = job
           const done = (result) => {
             job.status = 'done'
             job.ms = Date.now() - job.startedAt
-            job.files = result?.files ?? []
+            job.files = Array.isArray(result) ? result : (result?.files ?? [])
           }
           const fail = (error) => {
             job.ms = Date.now() - job.startedAt
@@ -4832,13 +5144,11 @@ export function apply(ctx) {
             job.error = String(error?.message ?? error)
           }
           if (state.edit.tool === 'img2img') {
-            const prompt = String(state.edit.prompt ?? '').trim() || String(state.form.prompt ?? '').trim()
-            if (prompt === '') return { toast: '先写提示词' }
             const [width, height] = String(state.form.size ?? '832x1216').split('x').map(Number)
             renderLogged('panel:edit', {
               prompt,
               sourceImage: state.edit.source,
-              strength: Number(state.edit.strength) || 0.55,
+              strength: optionalNumber(state.edit.strength, 0.55),
               width,
               height,
               steps: Number(state.form.steps) || config.steps,
@@ -4925,9 +5235,9 @@ export function apply(ctx) {
       let alive = true
       const push = async () => {
         try {
-          // No network here: the balance comes from the pool's cached
-          // subscription record, refreshed by the panel or by any probe.
-          const data = dshGoCache.data ?? (await buildDshGoData({ locale: caps?.locale }))
+          // Rebuild local snapshot each tick so balance updates from probes/panel
+          // actually show up on the status strip (still zero network calls).
+          const data = await buildDshGoData({ locale: caps?.locale })
           if (alive) emit(stripText(data, caps))
         } catch {
           // A strip that cannot read state stays silent; it must never throw.
@@ -4935,6 +5245,7 @@ export function apply(ctx) {
       }
       push()
       const timer = setInterval(push, 60000)
+      if (typeof timer.unref === 'function') timer.unref()
       return () => {
         alive = false
         clearInterval(timer)

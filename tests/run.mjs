@@ -12,10 +12,20 @@
  * one.
  */
 
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-nai-verify-'))
+const tempHome = mkdtempSync(join(tmpdir(), 'dsh-nai-verify-'))
+process.env.DSH_HOME = tempHome
+process.env.NAI_NO_AUTO_UPDATE = '1'
 
-await import('./verify.mjs')
+try {
+  await import('./verify.mjs')
+} finally {
+  try {
+    rmSync(tempHome, { recursive: true, force: true })
+  } catch {
+    // ignore cleanup failure on Windows handle lag
+  }
+}
