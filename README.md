@@ -17,7 +17,8 @@ DeepSeek Harness（DSH）的 NovelAI 出图插件：右侧栏面板 + 一组 `na
 - **画师串**：导入索引、搜索、预览、临时覆盖
 - **写提示词**：调用 DSH 配置的模型，把一句话 / 参考图写成结构化提示词；提示词预设支持新建、命名、切换、按段编辑、复制与导入导出。工作流见 [docs/prompt-tool-workflow.md](docs/prompt-tool-workflow.md)
 - **Key 池**：多 Key 多并发出图，401/403 停用、429/5xx 冷却换 Key
-- **DSH Go（Android）**：与侧栏同构的原生面板（创作 / 编辑 / 图库 / 资料库 / 设置 五页签）、原生图库缩略图与查看器、角色库/画师串搜索、输入框「AI 写词」胶囊、原生工具卡、余额状态条
+- **桌面工作室界面**：支持窄侧栏紧凑模式与宽屏双栏工作室（左侧导航栏、创作/图库双栏、图库内联详情抽屉、虚拟滚动、Toast 通知、`Ctrl+K` 快捷命令面板、`Ctrl+↑/↓` 提示词权重微调、本次会话历史回滚、局部重绘撤销/重做/缩放/实时笔刷环、编辑结果前后对比滑块）
+- **关于与自动更新**：「关于」页展示版本、安装方式（Git / 压缩包）、Release 日志与脱敏诊断导出；支持手动检查更新、一键更新（Git 快进合并 / 压缩包 SHA256 校验 + 自动备份与回滚）及后台自动更新开关
 - **调试日志**：写词 / 出图 / 连接测试全部留痕（含 TTFB 与下载字节数）
 
 ## 下载
@@ -56,7 +57,6 @@ dsh plugin --profile web add /root/.dsh/dsh-go/plugins/dsh-nai-imagegen
 | 代理 | 留空直连；`auto` 跟随系统代理；或填 `http://127.0.0.1:7890` |
 | 请求总时限 | 单次出图的总时限，默认 300000 ms（5 分钟），`0` 关闭 |
 | V5 共享试用 | 是否发送 `use_new_shared_trial`（仅 V5），默认开 |
-| 成人向创作范围 | 写词时附加成年人虚构插画的范围说明（默认关，开启后被拒自动重试一次） |
 | 工具调用输出 | 写词改走 JSON toolcall 再摊平成字段（默认关）；「描述画面」旁也可按次开关 |
 
 也可以让 Agent 用 `nai_config` 修改，或直接编辑 `$DSH_HOME/nai-imagegen/config.json`。
@@ -86,18 +86,21 @@ dsh plugin --profile web add /root/.dsh/dsh-go/plugins/dsh-nai-imagegen
 ## 目录
 
 ```
-index.js          宿主半侧：工具与 HTTP API
-client.js         浏览器半侧：侧栏面板（手写预构建）
-lib/              网络、配置、角色、画师串、DSH Go 视图等
-tests/run.mjs     离线测试入口（隔离 DSH_HOME，不污染真实日志）
-DESIGN.md         面板设计语言与 token
+index.js              宿主半侧：工具、HTTP API 与自动更新器
+src/client/           浏览器半侧源码（模块化组件 / 样式 / 双语字典）
+scripts/build-client.mjs  零依赖打包脚本（将 src/client/ 打包为 client.js）
+client.js             浏览器半侧预构建产物（DSH 直接加载）
+lib/                  网络、配置、更新器、角色、画师串等
+tests/run.mjs         离线测试入口（隔离 DSH_HOME，不污染真实日志）
+DESIGN.md             面板设计语言与 token
 config.example.json
 ```
 
 ## 开发
 
 ```sh
-npm run verify   # 69 项离线检查
+npm run build:client   # 从 src/client/ 重新打包 client.js（零依赖，< 50ms）
+npm run verify         # 离线验证套件
 ```
 
 无外部运行时依赖，只需要 Node.js 22.19+。改动宿主代码后需重启 DSH；仅前端改动刷新页面即可。

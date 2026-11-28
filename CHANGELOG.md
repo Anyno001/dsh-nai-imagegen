@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-11-28 · 1.0.0
+
+### Added
+
+- **关于页、检查更新与自动更新**：新增 `lib/updater.js` 与 `GET /about`、`GET /update/status`、`POST /update/check`、`POST /update/apply`、`GET /diagnostics` 接口。侧栏新增「关于」页，支持 GitHub Releases 检查更新（ETag + `304` 缓存）、有新版时自动红点提示、Release Notes 预览、一键下载更新与实时进度条、重启生效提示条，以及脱敏诊断报告导出。同时支持 Git 安装（工作区保护 + `git merge --ff-only`）与 ZIP 发布包安装（`SHA256SUMS.txt` 强校验、防 Zip Slip、保留用户配置与画作目录、失败自动回滚）。新增 `autoCheckUpdate`、`autoApplyUpdate`、`updateMirror` 配置项与 24 小时后台定时检查。
+- **零依赖前端模块化构建流水线**：将原本单文件 `client.js` 拆分为 `src/client/` 模块目录，并新增零外部依赖的纯 Node 打包脚本 `scripts/build-client.mjs`（`npm run build:client` / `npm run check:client`），自动生成预构建 `client.js`；CI 与 Release 工作流均强制校验源码与产物一致，发版自动生成并上传 `SHA256SUMS.txt`。
+- **桌面端交互体验升级（方案 B）**：统一明暗主题选择器弹窗（`picker-modals`）、全局轻提示堆栈（`toast`）、`Ctrl+K` / `Cmd+K` 全局命令面板（`command-palette`）、大图库虚拟滚动网格（`virtual-grid`），以及 Inpaint 局部重绘升级（`Ctrl+Z` / `Ctrl+Y` 撤销重做、`1× / 1.5× / 2×` 画布缩放、实时跟随鼠标的画笔圈预览）。
+- **宽屏桌面创作工作室（方案 C）**：宽屏下自动启用左侧图标导航栏（`≥1100px`）与出图/图库双栏 Split-Pane 布局（`≥920px`），窄侧边栏自动回退单栏；新增 Prompt Token 估算栏与 `Ctrl+↑/↓` 权重微调（`1.2::tag::`）、编辑前后拖拽对比滑块（`compare-slider`）、本次会话时间线与 Prompt 差异回退（`session-timeline`），以及图库内联检视抽屉（`gallery-inspector`）。
+
+### Changed
+
+- **后端代码模块化与健壮性整理**：提取公共原子文件存储/锁工具 `lib/json-store.js` 与数值约束工具 `lib/num.js`，统一各模块配置/画师/角色/预设读写；补齐 `config.example.json`、`README.md` 与 `README.en.md` 中的新配置与开发构建说明。
+
+### Fixed
+
+- **后端安全与解析边界修复**：修正 `KeyPool.addKey` 更新同指纹 Key 后的索引一致性、`buildPayload` 校验错误正确返回 400 而非误报 `NAI_UNREACHABLE`、`ucPresetText`/`artistById` 防止 `null`/空串/布尔值隐式转换为 `0`、`format.js` 忽略 `<image_think>` 内的尺寸并支持小写字段、`png-meta.js` 安全处理 UTF-16LE / XMP-first JPEG / 截断 EXIF、`importPresets` 拒绝数组与无关对象、`defineTool` 启用 `additionalProperties: false` 拒绝未声明字段、`nai_read_image` 输出真实换行并拒绝非图片文件。
+- **离线验证扩展至 101 项**：新增客户端构建一致性、i18n 键值对齐、更新器 SemVer/镜像/SHA256SUMS/Zip Slip/端到端模拟 GitHub Release 升级回滚，以及 `GET /about` 与 `GET /diagnostics` 脱敏回归测试。
+
 ## 2026-11-20 · 0.9.8
 
 ### Added

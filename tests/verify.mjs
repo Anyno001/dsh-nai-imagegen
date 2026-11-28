@@ -14,8 +14,17 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateSync, gzipSync } from 'node:zlib'
-import { acceptForDecode, buildPayload, decodeResponse, generateUrlCandidates, insideFreeBand, readBaseImage, sniffImage, MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS } from '../lib/nai.js'
+import { acceptForDecode, buildPayload, decodeResponse, generate, generateUrlCandidates, insideFreeBand, readBaseImage, sniffImage, MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS } from '../lib/nai.js'
 import { readNaiImage, readStealth, imageKind } from '../lib/png-meta.js'
+import { KeyPool } from '../lib/keypool.js'
+import { ucPresetText } from '../lib/uc-presets.js'
+import { artistById } from '../lib/artist-library.js'
+import { maybeParseImageBlock } from '../lib/format.js'
+import { defineTool } from '../lib/tool.js'
+import { applyMirrorUrl, applyUpdate, checkForUpdates, compareSemver, extractReleaseZip, parseSha256Sums } from '../lib/updater.js'
+import { buildClientSource } from '../scripts/build-client.mjs'
+import { createHash } from 'node:crypto'
+import { mkdir } from 'node:fs/promises'
 import { httpRequest } from '../lib/net.js'
 import { createServer } from 'node:http'
 import { defaults as configDefaults, sourceDirOf } from '../lib/config.js'
@@ -1762,6 +1771,472 @@ await check('POST /png-meta reads an uploaded PNG and rejects one without a reco
   const bad = await call(handler, { method: 'POST', url: '/nai-imagegen/api/png-meta?name=b.png', body: makePng(4, 4) })
   assert.equal(bad.status, 422)
   assert.ok(JSON.parse(bad.body).error)
+})
+
+// ------------------------------------------------ audit & optimization regressions --
+await check('GET /config never exposes stored key tokens', async () => {
+  const secret = 'pst-super-secret-regression-token-123456'
+  await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/keys/add',
+    body: JSON.stringify({ label: 'leak-check', token: secret })
+  })
+  const res = await call(handler, { url: '/nai-imagegen/api/config' })
+  assert.equal(res.status, 200)
+  assert.ok(!res.body.includes(secret), 'GET /config must not leak key token')
+  const parsed = JSON.parse(res.body)
+  assert.ok(Array.isArray(parsed.keys))
+  assert.ok(parsed.keys.every((k) => !('token' in k)))
+})
+
+await check('KeyPool.addKey updating an existing fingerprint keeps id addressable', () => {
+  const pool = new KeyPool({ call: async () => ({}) })
+  pool.addKey({ id: 'old-id', label: 'first', token: 'pst-same-token-value-111' })
+  pool.addKey({ id: 'new-id', label: 'renamed', token: 'pst-same-token-value-111' })
+  assert.equal(pool.list().length, 1)
+  assert.equal(pool.list()[0].id, 'new-id')
+  const updated = pool.updateKey('new-id', { enabled: false })
+  assert.equal(updated.id, 'new-id')
+  assert.equal(updated.enabled, false)
+  assert.equal(pool.list()[0].enabled, false)
+  assert.equal(pool.removeKey('new-id'), true)
+  assert.equal(pool.list().length, 0)
+})
+
+await check('generate() surfaces buildPayload validation errors as 400 without NAI_UNREACHABLE', async () => {
+  await assert.rejects(
+    () =>
+      generate({
+        baseUrl: 'https://image.novelai.net',
+        token: 'pst-dummy',
+        model: 'nai-diffusion-3',
+        prompt: '1girl',
+        vibes: [{ base64: 'QQ==', strength: 0.6, info: 0.7 }]
+      }),
+    (err) => {
+      assert.equal(err.statusCode, 400)
+      assert.notEqual(err.code, 'NAI_UNREACHABLE')
+      assert.match(err.message, /氛围转移/)
+      return true
+    }
+  )
+})
+
+await check('ucPresetText and artistById reject null/empty/boolean coercion to 0', () => {
+  assert.equal(ucPresetText('nai-diffusion-5-full', null), '')
+  assert.equal(ucPresetText('nai-diffusion-5-full', ''), '')
+  assert.equal(ucPresetText('nai-diffusion-5-full', false), '')
+  assert.equal(ucPresetText('nai-diffusion-5-full', undefined), '')
+  assert.ok(ucPresetText('nai-diffusion-5-full', 0).length > 0)
+
+  const fakeView = { byId: new Map([[0, { id: 0, name: 'zero' }]]) }
+  assert.equal(artistById(fakeView, ''), null)
+  assert.equal(artistById(fakeView, null), null)
+  assert.equal(artistById(fakeView, false), null)
+  assert.equal(artistById(fakeView, 0)?.name, 'zero')
+})
+
+await check('format.js ignores size inside <image_think> and parses lowercase fields', () => {
+  const text = [
+    '<image>',
+    '<image_think>maybe size:512x512 in thinking</image_think>',
+    'image###size:832x1216;',
+    'scene: 1girl, outdoor;',
+    'char1: red hair | centers: B2;',
+    'char1 uc: hat;',
+    'scene uc: blurry;###',
+    '</image>'
+  ].join('\n')
+  const parsed = maybeParseImageBlock(text)
+  assert.equal(parsed?.ok, true)
+  assert.equal(parsed.width, 832)
+  assert.equal(parsed.height, 1216)
+  assert.equal(parsed.characters.length, 1)
+  assert.equal(parsed.characters[0].negative, 'hat')
+})
+
+await check('png-meta handles UTF-16LE without mutating buffer, XMP-first JPEG, and truncated EXIF', () => {
+  const outer = JSON.stringify({ Title: 'AI generated image', Software: 'NovelAI', Source: 'NovelAI Diffusion V5 0ADF9AB7', Comment: JSON.stringify(NAI_COMMENT) })
+  const utf16le = Buffer.concat([Buffer.from('UNICODE\0', 'latin1'), Buffer.from(outer, 'utf16le')])
+  // Build a little-endian TIFF with UTF-16LE UserComment
+  const head = Buffer.alloc(8)
+  head.write('II', 0, 'latin1')
+  head.writeUInt16LE(42, 2)
+  head.writeUInt32LE(8, 4)
+  const ifd = Buffer.alloc(2 + 12 + 4)
+  ifd.writeUInt16LE(1, 0)
+  ifd.writeUInt16LE(0x9286, 2)
+  ifd.writeUInt16LE(7, 4)
+  ifd.writeUInt32LE(utf16le.length, 6)
+  ifd.writeUInt32LE(8 + ifd.length, 10)
+  const tiff = Buffer.concat([head, ifd, utf16le])
+  const webp = makeWebp(tiff)
+  const snapshot = Buffer.from(webp)
+  const meta = readNaiImage(webp)
+  assert.equal(meta.ok, true)
+  assert.equal(meta.params.seed, 120058854)
+  assert.ok(webp.equals(snapshot), 'readNaiImage must not mutate input buffer')
+
+  // XMP-first JPEG followed by Exif APP1
+  const xmpPayload = Buffer.from('http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>', 'latin1')
+  const xmpHead = Buffer.alloc(4)
+  xmpHead[0] = 0xff
+  xmpHead[1] = 0xe1
+  xmpHead.writeUInt16BE(xmpPayload.length + 2, 2)
+  const exifPayload = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff])
+  const exifHead = Buffer.alloc(4)
+  exifHead[0] = 0xff
+  exifHead[1] = 0xe1
+  exifHead.writeUInt16BE(exifPayload.length + 2, 2)
+  const xmpFirstJpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), xmpHead, xmpPayload, exifHead, exifPayload, Buffer.from([0xff, 0xd9])])
+  assert.equal(readNaiImage(xmpFirstJpeg).ok, true)
+
+  // Truncated EXIF segment should fail cleanly, never throw RangeError
+  const trunc = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x0c]), Buffer.from('Exif\0\0II*\0', 'latin1'), Buffer.from([0xff, 0xd9])])
+  assert.equal(readNaiImage(trunc).ok, false)
+})
+
+await check('importPresets rejects arrays and unrelated objects', async () => {
+  await assert.rejects(() => importPresetsDoc([]), /对象|无效/)
+  await assert.rejects(() => importPresetsDoc({ hello: 'world' }), /预设|无效|格式/)
+})
+
+await check('defineTool rejects unexpected extra arguments (additionalProperties: false)', async () => {
+  const tool = defineTool({
+    name: 'test_strict',
+    description: 'strict check',
+    parameters: { a: { type: 'string', required: true } },
+    execute: async () => 'ok'
+  })
+  assert.equal(await tool.execute({ a: 'yes' }), 'ok')
+  await assert.rejects(() => tool.execute({ a: 'yes', extra: 1 }), /not allowed/)
+})
+
+await check('nai_read_image emits real newlines and rejects non-image files', async () => {
+  const registered = new Map()
+  apply({
+    tools: {
+      register: (tool) => {
+        registered.set(tool.name, tool)
+        return () => {}
+      }
+    },
+    webServer: { register: () => () => {} },
+    effect: () => () => {},
+    inject: () => {}
+  })
+  const readTool = registered.get('nai_read_image')
+  assert.ok(readTool)
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-nai-readimg-'))
+  try {
+    const pngPath = join(dir, 'sample.png')
+    const png = makeRgbaPng(4, 4, () => 255, [
+      textChunkOf('Source', 'NovelAI Diffusion V5 0ADF9AB7'),
+      textChunkOf('Comment', JSON.stringify(NAI_COMMENT))
+    ])
+    await writeFile(pngPath, png)
+    const signal = new AbortController().signal
+    const out = await readTool.execute({ path: pngPath }, { signal })
+    const text = typeof out === 'string' ? out : String(out?.text ?? '')
+    assert.ok(text.includes('\n'), 'output should use real newlines')
+    assert.ok(!text.includes('\\n'), 'output must not contain double-escaped \\\\n')
+
+    const txtPath = join(dir, 'not-an-image.txt')
+    await writeFile(txtPath, 'hello world')
+    await assert.rejects(() => readTool.execute({ path: txtPath }, { signal }), /PNG \/ WebP \/ JPEG|魔数/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('client.js smoke test: module loads, codeButtons toggles cleanly, doctor passes client checks', async () => {
+  const src = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  const { runInNewContext } = await import('node:vm')
+  let loaded = null
+  const createdNodes = []
+  const makeEl = (tag) => {
+    const attrs = new Map()
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      style: {},
+      dataset: {},
+      children: [],
+      parentElement: null,
+      textContent: '',
+      className: '',
+      setAttribute(k, v) { attrs.set(k, String(v)) },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null },
+      removeAttribute(k) { attrs.delete(k) },
+      append(...nodes) { for (const n of nodes) { if (n && typeof n === 'object') { n.parentElement = el; el.children.push(n) } } },
+      appendChild(n) { el.append(n); return n },
+      replaceChildren() { el.children = [] },
+      remove() { el._removed = true },
+      closest() { return null },
+      querySelector() { return null },
+      addEventListener() {}
+    }
+    createdNodes.push(el)
+    return el
+  }
+  const hostEl = makeEl('div')
+  const preEl = makeEl('pre')
+  const codeEl = makeEl('code')
+  codeEl.className = 'language-nai'
+  codeEl.textContent = '1girl, solo, looking at viewer, masterpiece, best quality, blue hair, smiling, outdoors'
+  preEl.querySelector = (sel) => (sel === 'code' ? codeEl : null)
+  hostEl.append(preEl)
+  const doc = {
+    hidden: false,
+    head: makeEl('head'),
+    body: makeEl('body'),
+    getElementById: () => null,
+    createElement: makeEl,
+    querySelectorAll: (sel) => (sel === 'pre' ? [preEl] : []),
+    addEventListener() {},
+    removeEventListener() {}
+  }
+  class FakeObserver {
+    observe() {}
+    disconnect() {}
+  }
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(entry) { loaded = entry }
+      }
+    },
+    document: doc,
+    MutationObserver: FakeObserver,
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    URL,
+    Blob,
+    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' })
+  }
+  runInNewContext(src, sandbox, { filename: 'client.js' })
+  assert.ok(loaded && typeof loaded.factory === 'function')
+  const mod = loaded.factory((id) => {
+    assert.equal(id, 'react')
+    return { createElement: () => null, useState: (v) => [v, () => {}], useRef: (v) => ({ current: v }), useEffect: () => {}, useCallback: (fn) => fn, useMemo: (fn) => fn() }
+  })
+  // Toggling codeButtons on and off must iterate `decorated` (Map, not WeakMap) without throwing.
+  const dispose = mod.installCodeButtons((k) => k)
+  assert.equal(hostEl.getAttribute('data-nai-imagegen-block'), '1')
+  dispose()
+  assert.equal(hostEl.getAttribute('data-nai-imagegen-block'), null)
+
+  // Verify doctor client checks still pass end-to-end via GET /doctor after dead-code cleanup.
+  const docRes = await call(handler, { url: '/nai-imagegen/api/doctor' })
+  const docReport = JSON.parse(docRes.body)
+  const clientChecks = docReport.checks.filter((c) => /client|classifier|code-block|image menu|auto-render|floating studio|per-mode|prompt rewrite/i.test(c.name))
+  assert.ok(clientChecks.length >= 6)
+  for (const c of clientChecks) assert.equal(c.ok, true, `doctor check failed: ${c.name} (${c.detail})`)
+
+  // Verify zh/en locale parity, prompt weight helper, and narrow isOurOutput matching.
+  const zhKeys = Object.keys(mod.zh).sort()
+  const enKeys = Object.keys(mod.en).sort()
+  assert.deepEqual(zhKeys, enKeys, 'zh and en locale dictionaries must have identical keys')
+
+  const bumped = mod.adjustSelectionWeight('1girl, blue hair, solo', 7, 16, 0.1)
+  assert.equal(bumped.text, '1girl, 1.1::blue hair::, solo')
+  const unwrapped = mod.adjustSelectionWeight(bumped.text, bumped.start, bumped.end, -0.1)
+  assert.equal(unwrapped.text, '1girl, blue hair, solo')
+  const parsed = mod.parsePromptTokens('1.2::masterpiece::, 1girl, -0.5::hat::')
+  assert.equal(parsed.count, 3)
+  assert.equal(parsed.weighted, 2)
+
+  assert.equal(mod.isOurOutput({ src: 'https://example.com/banner.png', naturalWidth: 1024, naturalHeight: 768 }), false)
+  assert.equal(mod.isOurOutput({ src: '/attachments/v1/objects/abc', naturalWidth: 832, naturalHeight: 1216 }), true)
+  assert.equal(mod.isOurOutput({ src: '/nai-imagegen/api/file?name=a.png', naturalWidth: 32, naturalHeight: 32 }), true)
+})
+
+await check('client.js matches fresh output of scripts/build-client.mjs', async () => {
+  const onDisk = (await readFile(new URL('../client.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
+  const fresh = await buildClientSource()
+  assert.equal(onDisk, fresh, 'client.js must stay in sync with src/client/')
+})
+
+// ------------------------------------------------------ updater & about tests --
+/** Build a minimal stored-entry ZIP buffer in pure Node for updater tests. */
+function makeStoredZip(entries) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8')
+    const dataBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8')
+    const crc = crc32(dataBuf)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0, 6)
+    local.writeUInt16LE(0, 8) // STORE
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(dataBuf.length, 18)
+    local.writeUInt32LE(dataBuf.length, 22)
+    local.writeUInt16LE(nameBuf.length, 26)
+    local.writeUInt16LE(0, 28)
+    locals.push(local, nameBuf, dataBuf)
+
+    const cd = Buffer.alloc(46)
+    cd.writeUInt32LE(0x02014b50, 0)
+    cd.writeUInt16LE(20, 4)
+    cd.writeUInt16LE(20, 6)
+    cd.writeUInt16LE(0, 8)
+    cd.writeUInt16LE(0, 10)
+    cd.writeUInt32LE(crc, 16)
+    cd.writeUInt32LE(dataBuf.length, 20)
+    cd.writeUInt32LE(dataBuf.length, 24)
+    cd.writeUInt16LE(nameBuf.length, 28)
+    cd.writeUInt32LE(offset, 42)
+    centrals.push(cd, nameBuf)
+    offset += local.length + nameBuf.length + dataBuf.length
+  }
+  const cdBuf = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(cdBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, cdBuf, eocd])
+}
+
+await check('updater semver, mirror URL, and SHA256SUMS helpers work accurately', () => {
+  assert.equal(compareSemver('0.9.8', '0.10.0'), -1)
+  assert.equal(compareSemver('v1.0.0', '1.0.0'), 0)
+  assert.equal(compareSemver('1.0.0-rc.1', '1.0.0'), -1)
+  assert.equal(compareSemver('1.2.3', '1.2.2'), 1)
+
+  assert.equal(
+    applyMirrorUrl('https://github.com/a/b/releases/download/v1/x.zip', 'https://gh-proxy.com/'),
+    'https://gh-proxy.com/https://github.com/a/b/releases/download/v1/x.zip'
+  )
+  assert.equal(applyMirrorUrl('https://api.github.com/repos/a/b', 'https://gh-proxy.com/'), 'https://api.github.com/repos/a/b')
+  assert.equal(applyMirrorUrl('https://github.com/a/b', ''), 'https://github.com/a/b')
+
+  const sums = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dist/foo.zip\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *bar.zip\n'
+  assert.equal(parseSha256Sums(sums, 'foo.zip'), 'a'.repeat(64))
+  assert.equal(parseSha256Sums(sums, 'bar.zip'), 'b'.repeat(64))
+  assert.equal(parseSha256Sums(sums, 'missing.zip'), null)
+})
+
+await check('extractReleaseZip rejects Zip Slip traversal entries', async () => {
+  const badZip = makeStoredZip([
+    { name: 'dsh-nai-imagegen-friend/plugin/dsh-nai-imagegen/package.json', data: '{"version":"1.0.0"}' },
+    { name: 'dsh-nai-imagegen-friend/plugin/dsh-nai-imagegen/../../escape.txt', data: 'evil' }
+  ])
+  const stage = await mkdtemp(join(tmpdir(), 'dsh-nai-zipslip-'))
+  try {
+    await assert.rejects(() => extractReleaseZip(badZip, stage), /outside the allowed directory/)
+  } finally {
+    await rm(stage, { recursive: true, force: true })
+  }
+})
+
+await check('updater checks GitHub release with ETag/304 and applies ZIP update with SHA256, backup, and user-file preservation', async () => {
+  const fakeRoot = await mkdtemp(join(tmpdir(), 'dsh-nai-updroot-'))
+  let server = null
+  try {
+    await writeFile(join(fakeRoot, 'package.json'), JSON.stringify({ name: 'dsh-nai-imagegen', version: '0.9.8', repository: { url: 'https://github.com/kalinkamineral/dsh-nai-imagegen.git' } }))
+    await writeFile(join(fakeRoot, 'index.js'), 'export const v = "old"\n')
+    await writeFile(join(fakeRoot, 'client.js'), '// old client\n')
+    await writeFile(join(fakeRoot, 'stale.js'), '// removed in new release\n')
+    await writeFile(join(fakeRoot, 'config.local.json'), '{"keep":"me"}\n')
+    await mkdir(join(fakeRoot, 'assets', 'thumbs'), { recursive: true })
+    await writeFile(join(fakeRoot, 'assets', 'thumbs', 'keep.webp'), 'thumb-bytes')
+
+    const zipName = 'dsh-nai-imagegen-friend-v0.9.9.zip'
+    const zipBuf = makeStoredZip([
+      { name: 'dsh-nai-imagegen-friend/README-friend.md', data: '# Friend\n' },
+      { name: 'dsh-nai-imagegen-friend/plugin/dsh-nai-imagegen/package.json', data: JSON.stringify({ name: 'dsh-nai-imagegen', version: '0.9.9' }) },
+      { name: 'dsh-nai-imagegen-friend/plugin/dsh-nai-imagegen/index.js', data: 'export const v = "new"\n' },
+      { name: 'dsh-nai-imagegen-friend/plugin/dsh-nai-imagegen/client.js', data: '// new client\n' }
+    ])
+    const shaHex = createHash('sha256').update(zipBuf).digest('hex')
+    let apiHits = 0
+
+    server = createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1')
+      if (u.pathname === '/repos/kalinkamineral/dsh-nai-imagegen/releases/latest') {
+        apiHits += 1
+        if (req.headers['if-none-match'] === '"etag-099"') {
+          res.writeHead(304)
+          return res.end()
+        }
+        const addr = server.address()
+        const origin = `http://127.0.0.1:${addr.port}`
+        const body = JSON.stringify({
+          tag_name: 'v0.9.9',
+          name: 'v0.9.9 Desktop Studio',
+          body: 'New About tab and auto-updater',
+          html_url: `${origin}/release`,
+          published_at: '2026-11-28T00:00:00Z',
+          assets: [
+            { name: zipName, size: zipBuf.length, browser_download_url: `${origin}/redirect-zip` },
+            { name: 'SHA256SUMS.txt', size: 100, browser_download_url: `${origin}/SHA256SUMS.txt` }
+          ]
+        })
+        res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"etag-099"' })
+        return res.end(body)
+      }
+      if (u.pathname === '/redirect-zip') {
+        res.writeHead(302, { Location: `/download/${zipName}` })
+        return res.end()
+      }
+      if (u.pathname === `/download/${zipName}`) {
+        res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': zipBuf.length })
+        return res.end(zipBuf)
+      }
+      if (u.pathname === '/SHA256SUMS.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        return res.end(`${shaHex}  ${zipName}\n`)
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const apiBaseUrl = `http://127.0.0.1:${server.address().port}`
+
+    const checked = await checkForUpdates({ packageRoot: fakeRoot, force: true, apiBaseUrl })
+    assert.equal(checked.installMode, 'zip')
+    assert.equal(checked.update.available, true)
+    assert.equal(checked.update.latest.version, '0.9.9')
+
+    const applied = await applyUpdate({ packageRoot: fakeRoot, apiBaseUrl })
+    assert.equal(applied.version, '0.9.9')
+    assert.equal(applied.update.appliedVersion, '0.9.9')
+    assert.equal(await readFile(join(fakeRoot, 'index.js'), 'utf8'), 'export const v = "new"\n')
+    assert.equal(await readFile(join(fakeRoot, 'config.local.json'), 'utf8'), '{"keep":"me"}\n')
+    assert.equal(await readFile(join(fakeRoot, 'assets', 'thumbs', 'keep.webp'), 'utf8'), 'thumb-bytes')
+    // Stale managed file must be removed
+    await assert.rejects(() => readFile(join(fakeRoot, 'stale.js'), 'utf8'))
+    assert.ok(apiHits >= 1)
+  } finally {
+    if (server) await new Promise((resolve) => server.close(resolve))
+    await rm(fakeRoot, { recursive: true, force: true })
+  }
+})
+
+await check('GET /about and GET /diagnostics answer cleanly without leaking tokens', async () => {
+  const aboutRes = await call(handler, { url: '/nai-imagegen/api/about' })
+  assert.equal(aboutRes.status, 200)
+  const aboutBody = JSON.parse(aboutRes.body)
+  assert.equal(aboutBody.name, 'dsh-nai-imagegen')
+  assert.ok(typeof aboutBody.version === 'string' && aboutBody.version.length > 0)
+  assert.ok(aboutBody.installMode === 'git' || aboutBody.installMode === 'zip')
+
+  const diagRes = await call(handler, { url: '/nai-imagegen/api/diagnostics' })
+  assert.equal(diagRes.status, 200)
+  assert.ok(!diagRes.body.includes('pst-super-secret-regression-token'), 'GET /diagnostics must never expose tokens')
+  const diagBody = JSON.parse(diagRes.body)
+  assert.equal(diagBody.plugin.name, 'dsh-nai-imagegen')
+  assert.equal('token' in diagBody.config, false)
+  assert.equal('keys' in diagBody.config, false)
 })
 
 // --------------------------------------------------------------------- report --

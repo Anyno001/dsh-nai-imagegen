@@ -1,7 +1,7 @@
 {
   "name": "dsh-nai-imagegen",
   "description": "NovelAI 文生图插件：侧栏面板管理凭据与默认参数，宿主半侧注册 nai_* 工具直连 NovelAI 图像 API，出图落盘后由 Agent 在正文里内联显示。",
-  "version": "0.9.8",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -71,6 +71,8 @@
     "assets": "assets"
   },
   "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check",
     "verify": "node tests/run.mjs",
     "install:profile": "node install.mjs",
     "install:profile:apply": "node install.mjs --apply",

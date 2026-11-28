@@ -17,7 +17,8 @@ A NovelAI image-generation plugin for **DeepSeek Harness (DSH)**: a sidebar pane
 - **Artist strings**: import an index, search, preview, temporary override
 - **Prompt writer**: turns a sentence or a reference image into a structured NovelAI prompt using the model configured in DSH; presets can be created, named, switched, edited segment-by-segment, duplicated and imported/exported. Workflow: [docs/prompt-tool-workflow.md](docs/prompt-tool-workflow.md)
 - **Key pool**: several keys render concurrently; 401/403 disables a key, 429/5xx cools it down and retries elsewhere
-- **DSH Go (Android)**: a native panel mirroring the sidebar (Create / Edit / Gallery / Library / Settings tabs), native gallery thumbnails and viewer, character/artist search, a composer「AI Write」capsule, native tool cards, and a balance strip
+- **Desktop Studio UI**: adaptive compact sidebar + wide split-pane studio (left icon rail, Create/Gallery split views, inline Gallery Inspector, virtualized grids, Toast notifications, `Ctrl+K` Command Palette, `Ctrl+↑/↓` prompt weight tuning, Session Timeline rollback, Inpaint Undo/Redo/Zoom/brush ring, and Before/After comparison slider)
+- **About & Auto-Update**: dedicated About tab showing version, install mode (Git vs ZIP), release notes, and sanitized diagnostic export; supports Check for Updates, one-click safe update (Git fast-forward or SHA256-verified ZIP swap with automatic backup/rollback), and background auto-update switches
 - **Debug log**: writer, render and connectivity calls are recorded (including TTFB and downloaded bytes)
 
 ## Download
@@ -56,7 +57,6 @@ Sidebar → NovelAI → Settings → Connection:
 | Proxy | blank = direct; `auto` = system proxy; or an explicit URL such as `http://127.0.0.1:7890` |
 | Request deadline | overall limit per render, default 300000 ms (5 min), `0` disables |
 | V5 shared trial | send `use_new_shared_trial` (v5 only), default on |
-| Adult scope | add the adult-fiction scope note to the writer (off by default; one refusal retry when on) |
 | Tool-call output | make the writer reply through a JSON toolcall (off by default); also toggleable per write next to the description |
 
 The agent can change the same settings with `nai_config`, or you can edit `$DSH_HOME/nai-imagegen/config.json` directly.
@@ -86,18 +86,21 @@ The agent can change the same settings with `nai_config`, or you can edit `$DSH_
 ## Layout
 
 ```
-index.js          host half: tools and HTTP API
-client.js         browser half: sidebar panel (prebuilt by hand)
-lib/              networking, config, characters, artist strings, DSH Go views
-tests/run.mjs     offline suite entry (isolated DSH_HOME, no real-log writes)
-DESIGN.md         panel design language and tokens
+index.js                  host half: tools, HTTP API, and auto-updater
+src/client/               browser half source (modular components, CSS, i18n)
+scripts/build-client.mjs  zero-dep bundler (builds client.js from src/client/)
+client.js                 prebuilt browser bundle loaded directly by DSH
+lib/                      networking, config, updater, characters, artist strings
+tests/run.mjs             offline suite entry (isolated DSH_HOME, no real-log writes)
+DESIGN.md                 panel design language and tokens
 config.example.json
 ```
 
 ## Development
 
 ```sh
-npm run verify   # 69 offline checks
+npm run build:client   # rebuild client.js from src/client/ (zero deps, < 50ms)
+npm run verify         # offline verification suite
 ```
 
 No runtime dependencies; Node.js 22.19+ is enough. Restart DSH after host-code changes; a page refresh is enough for client-only changes.

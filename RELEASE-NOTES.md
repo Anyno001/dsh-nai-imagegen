@@ -1,55 +1,44 @@
-## dsh-nai-imagegen v0.9.8
+## dsh-nai-imagegen v1.0.0
 
-### WebP 也能读图了
+桌面端（Desktop DSH）1.0.0 正式版：新增**关于页与自动更新**、**零依赖前端模块化构建**、**桌面端工作室级前端体验**，并完成全量后端安全与稳定性加固。
 
-官网出图一直同时提供 PNG 和 WebP，两种格式带的生成记录完整度相同——但插件此前只认 PNG，遇到 WebP 在文件头就被拒绝。现在四种来源按可信度依次尝试：
+### 关于页、检查更新与自动更新
 
-1. PNG 文本块（`Software` / `Source` / `Comment`）
-2. PNG alpha 通道隐写（`stealth_pngcomp`，文本块被工具清掉时仍可读）
-3. **WebP EXIF**
-4. **JPEG App1/Exif**
+- 导航栏新增「**关于**」页，发现新版本时自动亮起状态红点；支持一键检查更新、预览 Release Notes、实时进度条下载安装，以及安装完成后的重启生效提示条。
+- 支持两种安装形态：
+  1. **Git 克隆安装**：检测工作区干净状态后执行 `git fetch --tags` + `git merge --ff-only`，异常自动回滚。
+  2. **ZIP 发布包安装**：通过代理/可选镜像下载，强制校验 `SHA256SUMS.txt` 并防 Zip Slip 路径穿越，原子替换代码同时完整保留 `config*.json`、`_in`、`_out`、`logs`、`assets/thumbs`、`assets/full` 等用户数据，失败自动回滚。
+- 支持 24 小时后台自动检查（`autoCheckUpdate`）、可选自动静默应用（`autoApplyUpdate`）与镜像前缀（`updateMirror`），以及一键导出脱敏诊断报告（`GET /diagnostics`，不泄露任何 Key/Token）。
 
-WebP 的记录不在文本块里，而在 `EXIF` 的 `UserComment` 标签：`ASCII\0\0\0` + 一层外层 JSON（`Title / Description / Software / Source / Comment`），`Comment` 键内才是和 PNG 相同的那条内层 JSON；`ImageDescription` 与 `Software`（含模型哈希）同样可用。
+### 桌面端前端全面升级（零外部依赖）
 
-### 读图窗口接受三种格式
+- **模块化构建流水线**：前端拆分为 `src/client/` 目录，通过纯 Node 打包脚本 `scripts/build-client.mjs` 生成预构建 `client.js`（`npm run build:client` / `npm run check:client`），依然零 `node_modules` 依赖。
+- **统一桌面端交互**：明暗主题一致的选择器弹窗、全局轻提示堆栈、`Ctrl+K` / `Cmd+K` 全局命令面板、大图库虚拟滚动网格。
+- **Inpaint 局部重绘升级**：支持 `Ctrl+Z` / `Ctrl+Y` 撤销重做、`1× / 1.5× / 2×` 画布缩放、实时跟随鼠标的画笔圈预览。
+- **宽屏桌面工作室**：宽屏下自动切换左侧图标导航栏（`≥1100px`）与出图/图库双栏 Split-Pane 布局（`≥920px`），窄侧边栏自动回退单栏。
+- **高效创作工具**：Prompt Token 估算栏 + `Ctrl+↑/↓` 权重微调（`1.2::tag::`）、编辑前后拖拽对比滑块（Before/After）、本次会话时间线（含 Prompt Diff 与一键回退）、图库内联检视抽屉。
 
-文件选择器从 `image/png` 改为 PNG / WebP / JPEG，拖进来的参考图判断也从 `\.png$` 放宽；读图栏顶部显示实际格式，报错文案按容器区分。
+### 后端安全与稳定性加固
 
-**`nai_read_png` 改名为 `nai_read_image`**：它现在读三种格式，旧名字会误导。参数与返回字段不变，只新增 `container`（`png` / `webp` / `jpeg`）。
+- 抽出公共原子文件持久化/文件锁（`lib/json-store.js`）与数值边界约束（`lib/num.js`）。
+- 修复 `KeyPool.addKey` 更新同指纹条目后的 ID 索引、`buildPayload` 参数错误状态码透传、`ucPresetText`/`artistById` 隐式转 `0`、`<image_think>` 尺寸误解析、`png-meta.js` UTF-16LE 与截断 EXIF 处理、`importPresets` 结构校验、工具参数 `additionalProperties: false` 严格校验、`nai_read_image` 换行与非图校验等问题。
 
-### 去掉写词的「破限」开关
-
-侧栏、设置页、DSH Go 表单里的「破限（成人向范围）」都移除了，**保留「工具调用输出」**。一并去掉的还有那套范围说明正文，以及写词被拒之后额外重试一次的逻辑——被拒就是被拒，不再多花一次调用。`nai_write_prompt` 的 `adult` 参数与 `nai_config` 的 `writer_adult` 作为已废弃字段仍被接受但不再生效，旧调用不会突然报错；旧配置里的 `writerAdult` 键下次保存时自动消失。
-
-### 修好了一直红着的 CI
-
-`npm run verify` 里 `POST /generate accepts the panel vibe list…` 从 2026-11-16 起就一直失败，根因是两处错误处理：
-
-- **缺凭据报 401，不是 400**：没有 API Key 时抛的错误不带状态码，`sendError` 的兜底把它映射成 400「请求有误」。请求本身没问题，缺的是凭据。
-- **氛围转移先查文件、再查凭据**：`resolveVibes` 一开始就检查 Key，所以「指定了一张不存在的参考图」在没配 Key 的环境里会报「没有可用的 API Key」，把调用方的错误掩盖成环境问题。现在先把本地参考图读完（不存在就照实报「底图不存在」），再检查凭据。
-
-### 实测
-
-以一张 832×1216 的 V4.5 WebP：
-
-- 读出的 seed、sampler、steps、scale、cfg_rescale、尺寸与 PNG 记录完全一致；
-- 只凭记录复现（不加画师串 / UC 预设 / 质量词），结果与原图**逐像素相同**（`identical: True`）。
-
-### 安装
+### 安装与升级
 
 ```sh
 git clone https://github.com/kalinkamineral/dsh-nai-imagegen.git
 dsh plugin --profile desktop add "<克隆后的绝对路径>"
 ```
 
-DSH Go：把仓库放到手机的 `/root/.dsh/dsh-go/plugins/`，重启引擎。
+已有安装可直接在桌面端侧栏「关于」页一键检查并更新，或执行 `git pull --ff-only`。
 
 ### 分享版（附件）
 
-`dsh-nai-imagegen-friend-v0.9.8.zip`：只有插件本体 + 安装说明，不含任何 token、画师串、作品预览。
+- `dsh-nai-imagegen-friend-v1.0.0.zip`：只有插件本体 + 安装说明，不含任何 token、画师串、作品预览。
+- `SHA256SUMS.txt`：发布包 SHA-256 校验文件，供自动更新器与手工核验使用。
 
 ### 验证
 
-- 86 项离线测试（`npm run verify`），全过；本次新增 5 项（WebP EXIF 读取、JPEG EXIF 读取、无记录 WebP 的报错文案、WebP 与 PNG 记录产生相同的 replay、`/png-meta` 接受 WebP 上传），并更新了 4 项与破限开关相关的断言
-- 无运行时依赖，Node.js 22.19+
+- **101 项离线测试**（`npm run verify`）与 `npm run check:client` 全过（涵盖前端构建同步、中英文键值 100% 对齐、更新器 ETag/304/SHA256/Zip Slip/端到端升级回滚、`GET /about` 与 `GET /diagnostics` 脱敏断言）。
+- 零外部运行时依赖，Node.js 22+
 - 许可证：MIT
