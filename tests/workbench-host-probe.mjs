@@ -623,7 +623,7 @@ try {
         kind: 'tag',
         libraries: [{ id: 'lib1', name: 'x' }, { id: 'lib1', name: 'dup' }],
         entries: [
-          { id: 'e1', libraryId: 'lib1', key: '衬衫', value: 'shirt' },
+          { id: 'e1', libraryId: 'lib1', key: '服装··衬衫', value: 'shirt' },
           { id: 'e1', libraryId: 'nope', key: '服装·待分类', value: ' ' },
           { id: 'e3', libraryId: 'lib1', key: '待审核-服装·衬衫', value: 'x' }
         ]

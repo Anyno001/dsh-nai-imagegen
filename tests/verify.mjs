@@ -2239,6 +2239,170 @@ await check('GET /about and GET /diagnostics answer cleanly without leaking toke
   assert.equal('keys' in diagBody.config, false)
 })
 
+await check('market import normalizes colon keys, single-segment keys, and world books while still rejecting bad entries', async () => {
+  const { validateCatalog, importMarket, loadMarket } = await import('../lib/market.js')
+  const catalog = {
+    schemaVersion: 1,
+    kind: 'tag',
+    libraries: [
+      { id: 'lib-const', name: '标签库 9.5 · 常驻', active: true, kind: 'constant' },
+      { id: 'lib-comp', name: '标签库 9.5 · 构图', active: true, kind: 'composition' },
+      { id: 'lib-feat', name: '标签库 9.5 · 特征', active: true, kind: 'feature' }
+    ],
+    entries: [
+      { id: 'e1', libraryId: 'lib-const', key: '通用·分级', value: 'SFW/NSFW' },
+      { id: 'e2', libraryId: 'lib-comp', key: '背景：卧室', value: 'bedroom, on bed' },
+      { id: 'e3', libraryId: 'lib-feat', key: '精灵', value: 'elf, pointy ears' },
+      { id: 'e4', libraryId: 'lib-comp', key: '动作/姿势/性爱：其他版本1·变体', value: '> 标题\nstanding, smile' }
+    ]
+  }
+  assert.deepEqual(validateCatalog(catalog), [])
+  const imported = await importMarket(catalog)
+  assert.equal(imported.ok, true)
+  assert.equal(imported.count, 4)
+  assert.equal(imported.normalizedKeys, 3)
+  const loaded = await loadMarket()
+  assert.deepEqual(
+    loaded.catalog.entries.map((e) => e.key),
+    ['通用·分级', '背景·卧室', '标签库 9.5·特征·精灵', '动作/姿势/性爱·其他版本1·变体']
+  )
+
+  // World-book conversion works directly too.
+  const wbImported = await importMarket(
+    { entries: { 0: { uid: 1, comment: '背景：教室', content: 'classroom, desk' } } },
+    { fallbackName: '世界书测试' }
+  )
+  assert.equal(wbImported.count, 1)
+
+  // Empty segments and review placeholders are still rejected.
+  const badProblems = validateCatalog({
+    kind: 'tag',
+    libraries: [{ id: 'l1', name: 'L1' }],
+    entries: [
+      { id: 'b1', libraryId: 'l1', key: '服装··衬衫', value: 'shirt' },
+      { id: 'b2', libraryId: 'l1', key: '待审核-服装·衬衫', value: 'shirt' }
+    ]
+  })
+  assert.equal(badProblems.length, 2)
+})
+
+await check('library rebuildIndex recognises kind=tag and kind=character envelopes and skips JSON arrays', async () => {
+  const { rebuildIndex, lookup, resolveCharacter } = await import('../lib/library.js')
+  const dir = await mkdtemp(join(tmpdir(), 'nai-lib-rebuild-'))
+  const srcDir = join(dir, 'src')
+  const outDir = join(dir, 'idx')
+  try {
+    await mkdir(srcDir, { recursive: true })
+    await writeFile(
+      join(srcDir, '标签库.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: 'tag',
+        libraries: [
+          { id: 't1', name: '标签库 9.5 · 构图' },
+          { id: 't2', name: '常规模板 5.25' }
+        ],
+        entries: [
+          { id: 'tag95-uid86', libraryId: 't1', key: '背景：卧室', value: 'bedroom, pillow' },
+          { id: 'reg-1', libraryId: 't2', key: '紧身裙', value: 'tight dress' }
+        ]
+      })
+    )
+    await writeFile(
+      join(srcDir, '角色库.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: 'character',
+        groups: [{ id: 'g1', name: '碧蓝档案', active: true, order: 0 }],
+        characters: [
+          { id: 'fan85-uid63', groupId: 'g1', name: '阿慈谷日富美', keywords: ['日富美'], fixedFeatures: 'hifumi (blue_archive), yellow_halo', variableFeatures: [] }
+        ]
+      })
+    )
+    // Top-level array (like 画师库.json) must be ignored cleanly by rebuildIndex.
+    await writeFile(join(srcDir, '画师库.json'), JSON.stringify([{ name: 'demo', positivePrompt: 'artist:demo', negativePrompt: '' }]))
+
+    const res = await rebuildIndex({ sourceDir: srcDir, libraryDir: outDir })
+    const libs = res.written.map((w) => w.library).sort()
+    assert.deepEqual(libs, ['同人库8.5', '常规模板5.25', '标签库9.5'])
+
+    const found = await lookup('卧室', { libraryDir: outDir })
+    assert.ok(found.hits.some((h) => h.content.includes('bedroom')))
+    const resolved = await resolveCharacter('日富美', { libraryDir: outDir })
+    assert.ok(resolved.hits.some((h) => h.content.includes('hifumi (blue_archive)')))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('POST /libraries/import auto-detects and imports artist, character, and tag libraries end-to-end', async () => {
+  const { detectLibraryKind } = await import('../lib/library-import.js')
+  const artistPayload = [
+    { name: '测试画风A', sequence: 0, positivePrompt: 'artist:alpha, masterpiece', negativePrompt: 'lowres', referenceImage: null },
+    { name: '测试画风B', sequence: 1, positivePrompt: 'artist:beta, highres', negativePrompt: '', referenceImage: null }
+  ]
+  const wrappedArtists = { artists: [{ name: '包装画风', positive: 'artist:gamma', negative: 'blurry' }] }
+  const charPayload = {
+    schemaVersion: 1,
+    kind: 'character',
+    groups: [{ id: 'g-auto', name: '自动分组', active: true, order: 0 }],
+    characters: [{ id: 'c-auto-1', groupId: 'g-auto', name: '测试角色', keywords: ['测试角色'], fixedFeatures: 'silver hair, red eyes', variableFeatures: [] }]
+  }
+  const tagPayload = {
+    schemaVersion: 1,
+    kind: 'tag',
+    libraries: [{ id: 'lib-auto', name: 'SEX 模板 9.2 · 服装' }],
+    entries: [{ id: 'e-auto-1', libraryId: 'lib-auto', key: '汉服', value: '> 汉服\nhanfu, chinese clothes' }]
+  }
+
+  assert.equal(detectLibraryKind(artistPayload), 'artist')
+  assert.equal(detectLibraryKind(wrappedArtists), 'artist')
+  assert.equal(detectLibraryKind(charPayload), 'character')
+  assert.equal(detectLibraryKind(tagPayload), 'tag')
+
+  const rArt = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/libraries/import',
+    body: JSON.stringify({ rawText: `\uFEFF${JSON.stringify(artistPayload)}`, filename: '画师库.json' })
+  })
+  assert.equal(rArt.status, 200, rArt.body)
+  const bArt = JSON.parse(rArt.body)
+  assert.equal(bArt.detected, 'artist')
+  assert.equal(bArt.group, '画师库')
+  assert.equal(bArt.added, 2)
+
+  // Importing a second wrapped archive keeps the first archive group intact.
+  const rArt2 = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/import',
+    body: JSON.stringify({ payload: wrappedArtists, filename: '补充画师.json' })
+  })
+  assert.equal(rArt2.status, 200, rArt2.body)
+  const bArt2 = JSON.parse(rArt2.body)
+  assert.equal(bArt2.count, 3)
+
+  const rChar = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/libraries/import',
+    body: JSON.stringify({ payload: charPayload, filename: '角色库.json' })
+  })
+  assert.equal(rChar.status, 200, rChar.body)
+  const bChar = JSON.parse(rChar.body)
+  assert.equal(bChar.detected, 'character')
+  assert.equal(bChar.characters, 1)
+
+  const rTag = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/libraries/import',
+    body: JSON.stringify({ payload: tagPayload, filename: '标签库.json' })
+  })
+  assert.equal(rTag.status, 200, rTag.body)
+  const bTag = JSON.parse(rTag.body)
+  assert.equal(bTag.detected, 'tag')
+  assert.equal(bTag.count, 1)
+  assert.ok(bTag.written.some((w) => w.library === 'SEX模板9.2'))
+})
+
 // --------------------------------------------------------------------- report --
 if (failures.length > 0) {
   console.error(`\n${passed} passed, ${failures.length} failed`)

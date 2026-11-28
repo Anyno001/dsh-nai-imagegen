@@ -2448,7 +2448,12 @@ window.__ModuleLoader__.load({
             aboutDiagCopied: 'Sanitized diagnostics copied to clipboard',
             aboutUpdateFoundToast: 'New version available',
             aboutAlreadyLatestToast: 'You are already on the latest version',
-            aboutUpdateDoneToast: 'Update staged — restart DSH to take effect'
+            aboutUpdateDoneToast: 'Update staged — restart DSH to take effect',
+            sideSmartImport: 'Import JSON',
+            sideSmartImportHint: 'Auto-detects artist, character, tag libraries & world books (multi-select supported)',
+            sideImporting: 'Importing…',
+            sideArtistImported: 'Artists imported',
+            sideImportSummary: 'Imported'
           }
 
     }
@@ -3106,7 +3111,12 @@ window.__ModuleLoader__.load({
             aboutDiagCopied: '已复制脱敏诊断信息到剪贴板',
             aboutUpdateFoundToast: '发现新版本',
             aboutAlreadyLatestToast: '当前已是最新版本',
-            aboutUpdateDoneToast: '更新已应用，重启 DSH 后生效'
+            aboutUpdateDoneToast: '更新已应用，重启 DSH 后生效',
+            sideSmartImport: '导入库文件',
+            sideSmartImportHint: '自动识别画师库、角色库、标签库与世界书 JSON（支持一次多选）',
+            sideImporting: '导入中…',
+            sideArtistImported: '已导入画师库',
+            sideImportSummary: '已导入'
           }
 
     }
@@ -3459,8 +3469,11 @@ window.__ModuleLoader__.load({
         const [aiEditNote, setAiEditNote] = React.useState('')
         const dnaFileInput = React.useRef(null)
         const charImportInput = React.useRef(null)
+        const artistImportInput = React.useRef(null)
+        const smartImportInput = React.useRef(null)
         const [groupEdit, setGroupEdit] = React.useState(null)
         const [market, setMarket] = React.useState(null)
+        const [marketLib, setMarketLib] = React.useState('')
         const [marketPath, setMarketPath] = React.useState(() => (Array.isArray(draft0.marketPath) ? draft0.marketPath : []))
         const [marketQuery, setMarketQuery] = React.useState('')
         const marketImportInput = React.useRef(null)
@@ -5394,38 +5407,96 @@ window.__ModuleLoader__.load({
             setBusy('')
           }
         }
-        const onCharImport = async (event) => {
-          const file = event.target.files?.[0]
-          event.target.value = ''
-          if (!file) return
+        // ---- unified smart library importer (画师库 / 角色库 / 标签库 / 世界书) ----
+        const importLibraryFiles = async (fileList) => {
+          const files = Array.from(fileList ?? [])
+          if (files.length === 0) return
+          setBusy('market')
+          setError('')
+          const notes = []
+          const failures = []
+          let touchedArtists = false
+          let touchedChars = false
+          let touchedMarket = false
+          let touchedBooks = false
           try {
-            const payload = JSON.parse(await file.text())
-            await charCall('/characters/import', { payload, onDuplicate: 'overwrite' }, (body) =>
-              setNotice(`${t('sideCharImported')} ${body?.characters ?? ''}`)
-            )
-          } catch (err) {
-            setError(err instanceof SyntaxError ? t('sideJsonBad') : err.message)
+            for (const file of files) {
+              try {
+                const rawText = await file.text()
+                const body = await api('/libraries/import', {
+                  method: 'POST',
+                  body: JSON.stringify({ rawText, filename: file.name, onDuplicate: 'overwrite' })
+                })
+                if (body.detected === 'artist') {
+                  touchedArtists = true
+                  notes.push(`${file.name} → ${t('artist')}「${body.group}」${body.added ?? body.count ?? 0}`)
+                } else if (body.detected === 'character') {
+                  touchedChars = true
+                  if (Array.isArray(body.written) && body.written.length > 0) touchedBooks = true
+                  if (body.doc) setCharDoc(body.doc)
+                  notes.push(`${file.name} → ${t('sideChars')} ${body.characters ?? body.imported ?? 0}`)
+                } else if (body.detected === 'tag') {
+                  touchedMarket = true
+                  if (Array.isArray(body.written) && body.written.length > 0) touchedBooks = true
+                  notes.push(`${file.name} → ${t('sideMarket')} ${body.count ?? 0}`)
+                }
+              } catch (err) {
+                failures.push(`${file.name}: ${err instanceof SyntaxError ? t('sideJsonBad') : routeError(err)}`)
+              }
+            }
+            if (touchedArtists) await loadArtists(artistQuery, artistGroup)
+            if (touchedChars) await loadChars()
+            if (touchedMarket) {
+              await loadMarket()
+              setMarketLib('')
+              setMarketPath([])
+            }
+            if (touchedBooks) {
+              await loadLibInfo()
+            }
+            if (touchedArtists || touchedChars || touchedMarket || touchedBooks) {
+              await refreshStatus()
+            }
+            if (notes.length > 0) {
+              const msg = `${t('sideImportSummary')}：${notes.join(' · ')}`
+              setNotice(msg)
+              pushToast(msg, 'ok')
+            }
+            if (failures.length > 0) {
+              const msg = failures.join('\n')
+              setError(msg)
+              pushToast(failures[0], 'bad')
+            }
+          } finally {
+            setBusy('')
           }
+        }
+        const onCharImport = async (event) => {
+          const files = event.target.files
+          event.target.value = ''
+          await importLibraryFiles(files)
+        }
+        const onArtistImport = async (event) => {
+          const files = event.target.files
+          event.target.value = ''
+          await importLibraryFiles(files)
         }
 
         // ---- tag market ----
         const onMarketImport = async (event) => {
-          const file = event.target.files?.[0]
+          const files = event.target.files
           event.target.value = ''
-          if (!file) return
-          setBusy('market')
-          setError('')
-          try {
-            const catalog = JSON.parse(await file.text())
-            const body = await api('/market/import', { method: 'POST', body: JSON.stringify({ catalog }) })
-            await loadMarket()
-            setMarketPath([])
-            setNotice(`${t('sideMarketImported')} ${body.count ?? ''}`)
-          } catch (err) {
-            setError(err instanceof SyntaxError ? t('sideJsonBad') : routeError(err))
-          } finally {
-            setBusy('')
-          }
+          await importLibraryFiles(files)
+        }
+        /** Strip leading markdown `> title` comment lines from template-style tag values before inserting into a prompt. */
+        const cleanMarketTag = (value) => {
+          const raw = String(value ?? '').trim()
+          if (!raw.includes('\n')) return raw
+          const lines = raw.split(/\r?\n/)
+          let i = 0
+          while (i < lines.length && (lines[i].trim() === '' || lines[i].trim().startsWith('>'))) i += 1
+          const body = lines.slice(i).join('\n').trim()
+          return body || raw
         }
         /** The text of one caption field and its setter. */
         const captionField = (field) => {
@@ -6609,11 +6680,18 @@ window.__ModuleLoader__.load({
               )
             )
 
-          // The tag market, filtered by category path and search (`marketEntries` memoized above).
+          // The tag market, filtered by library, category path and search (`marketEntries` memoized above).
           const catalog = market?.catalog ?? null
+          const marketLibraries = Array.isArray(catalog?.libraries) ? catalog.libraries : []
+          const marketLibCounts = new Map()
+          for (const entry of marketEntries) {
+            marketLibCounts.set(entry.libraryId, (marketLibCounts.get(entry.libraryId) ?? 0) + 1)
+          }
+          const activeMarketLib = marketLib && marketLibraries.some((lib) => lib.id === marketLib) ? marketLib : ''
+          const marketPool = activeMarketLib ? marketEntries.filter((entry) => entry.libraryId === activeMarketLib) : marketEntries
           const marketLevels = []
           {
-            let pool = marketEntries
+            let pool = marketPool
             for (let depth = 0; depth < 4; depth += 1) {
               const options = [...new Set(pool.filter((entry) => entry.path.length > depth + 1).map((entry) => entry.path[depth]))]
               if (options.length === 0) break
@@ -6625,8 +6703,8 @@ window.__ModuleLoader__.load({
           }
           const marketQ = marketQuery.trim().toLowerCase()
           const marketShown = marketQ !== ''
-            ? marketEntries.filter((entry) => `${entry.key} ${entry.value}`.toLowerCase().includes(marketQ)).slice(0, 200)
-            : marketEntries.filter((entry) => marketLevels.every((level) => level.chosen === '' || entry.path[level.depth] === level.chosen)).slice(0, 300)
+            ? marketPool.filter((entry) => `${entry.key} ${entry.value}`.toLowerCase().includes(marketQ)).slice(0, 200)
+            : marketPool.filter((entry) => marketLevels.every((level) => level.chosen === '' || entry.path[level.depth] === level.chosen)).slice(0, 300)
 
           const createPane = h(
             'div',
@@ -7245,6 +7323,41 @@ window.__ModuleLoader__.load({
                     'div',
                     { className: 'nai-s-market' },
                     h('input', { className: 'nai-s-in', type: 'search', placeholder: t('sideMarketSearch'), value: marketQuery, onChange: (event) => setMarketQuery(event.target.value) }),
+                    marketLibraries.length > 1
+                      ? h(
+                          'div',
+                          { className: 'nai-s-market-tabs', role: 'group' },
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'nai-s-chip',
+                              'aria-pressed': activeMarketLib === '' ? 'true' : 'false',
+                              onClick: () => {
+                                setMarketLib('')
+                                setMarketPath([])
+                              }
+                            },
+                            `${t('sideAllLibs')} (${marketEntries.length})`
+                          ),
+                          marketLibraries.map((lib) =>
+                            h(
+                              'button',
+                              {
+                                key: lib.id,
+                                type: 'button',
+                                className: 'nai-s-chip',
+                                'aria-pressed': activeMarketLib === lib.id ? 'true' : 'false',
+                                onClick: () => {
+                                  setMarketLib(lib.id)
+                                  setMarketPath([])
+                                }
+                              },
+                              `${lib.name} (${marketLibCounts.get(lib.id) ?? 0})`
+                            )
+                          )
+                        )
+                      : null,
                     marketQ === ''
                       ? marketLevels.map((level) =>
                           h(
@@ -7268,31 +7381,32 @@ window.__ModuleLoader__.load({
                       : h(
                           'div',
                           { className: 'nai-s-market-grid' },
-                          marketShown.map((entry) =>
-                            h(
+                          marketShown.map((entry) => {
+                            const tagValue = cleanMarketTag(entry.value)
+                            return h(
                               'button',
                               {
                                 key: entry.id,
                                 type: 'button',
                                 className: 'nai-s-tag',
                                 title: `${entry.path.join(' · ')}\n${entry.value}`,
-                                'aria-pressed': tagInCaption(String(entry.value).trim()) ? 'true' : 'false',
+                                'aria-pressed': tagInCaption(tagValue) ? 'true' : 'false',
                                 onMouseDown: (event) => event.preventDefault(),
-                                onClick: () => toggleTag(entry.value)
+                                onClick: () => toggleTag(tagValue)
                               },
                               h('b', null, entry.leaf),
-                              h('i', null, entry.value)
+                              h('i', null, tagValue)
                             )
-                          )
+                          })
                         ),
                     h('p', { className: 'nai-s-hint' }, t('sideMarketHint'))
                   ),
               h(
                 'div',
                 { className: 'nai-s-row' },
-                btn(t('sideImport'), () => marketImportInput.current?.click(), { size: 's', disabled: busy === 'market' }),
+                btn(busy === 'market' ? t('sideImporting') : t('sideImport'), () => marketImportInput.current?.click(), { size: 's', disabled: busy === 'market', title: t('sideSmartImportHint') }),
                 catalog ? h('a', { className: 'nai-s-btn', 'data-size': 's', href: `${API}/market/export`, download: 'nai-tag-market.json' }, t('sideExport')) : null,
-                h('input', { ref: marketImportInput, type: 'file', accept: 'application/json,.json', hidden: true, onChange: onMarketImport })
+                h('input', { ref: marketImportInput, type: 'file', accept: 'application/json,.json', multiple: true, hidden: true, onChange: onMarketImport })
               )
             )
               ),
@@ -7656,7 +7770,13 @@ window.__ModuleLoader__.load({
               field('librarySourceDir', t('librarySourceDir'), { mono: true }),
               field('libraryDir', t('libraryDir'), { mono: true }),
               h('p', { className: 'nai-s-hint' }, t('sideIndexHint')),
-              h('div', null, btn(busy === 'reindex' ? t('sideReindexing') : t('sideReindex'), onReindex, { kind: 'primary', disabled: busy === 'reindex' }))
+              h(
+                'div',
+                { className: 'nai-s-row' },
+                btn(busy === 'reindex' ? t('sideReindexing') : t('sideReindex'), onReindex, { kind: 'primary', disabled: busy === 'reindex' }),
+                btn(busy === 'market' ? t('sideImporting') : t('sideSmartImport'), () => smartImportInput.current?.click(), { size: 's', disabled: busy === 'market', title: t('sideSmartImportHint') }),
+                h('input', { ref: smartImportInput, type: 'file', accept: 'application/json,.json', multiple: true, hidden: true, onChange: onMarketImport })
+              )
             )
           const libraryPane = h(
             'div',
@@ -7695,6 +7815,13 @@ window.__ModuleLoader__.load({
                   onChange: (event) => onArtistQuery(event.target.value)
                 }),
                 btn(t('refresh'), () => loadArtists(artistQuery, artistGroup), { kind: 'ghost', size: 's' }),
+                btn(busy === 'market' ? t('sideImporting') : t('sideImport'), () => artistImportInput.current?.click(), {
+                  kind: 'ghost',
+                  size: 's',
+                  disabled: busy === 'market',
+                  title: t('sideSmartImportHint')
+                }),
+                h('input', { ref: artistImportInput, type: 'file', accept: 'application/json,.json', multiple: true, hidden: true, onChange: onArtistImport }),
                 btn(t('sideArtistNew'), () => (newArtistDraft === null ? openNewArtist() : setNewArtistDraft(null)), {
                   kind: newArtistDraft === null ? 'primary' : 'ghost',
                   size: 's',
@@ -7919,9 +8046,9 @@ window.__ModuleLoader__.load({
                 btn(t('sideDnaFromImage'), () => setDnaOpen((open) => !open), { size: 's', pressed: dnaOpen ? 'true' : 'false' }),
                 btn(`＋ ${t('sideGroupNew')}`, () => setGroupEdit({ name: '' }), { kind: 'ghost', size: 's' }),
                 h('span', { className: 'nai-s-sp' }),
-                btn(t('sideImport'), () => charImportInput.current?.click(), { kind: 'ghost', size: 's' }),
+                btn(t('sideImport'), () => charImportInput.current?.click(), { kind: 'ghost', size: 's', title: t('sideSmartImportHint') }),
                 h('a', { className: 'nai-s-btn', 'data-kind': 'ghost', 'data-size': 's', href: `${API}/characters/export`, download: 'nai-characters.json' }, t('sideExport')),
-                h('input', { ref: charImportInput, type: 'file', accept: 'application/json,.json', hidden: true, onChange: onCharImport })
+                h('input', { ref: charImportInput, type: 'file', accept: 'application/json,.json', multiple: true, hidden: true, onChange: onCharImport })
               ),
               groupEdit !== null
                 ? h(

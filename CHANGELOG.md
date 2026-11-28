@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-11-28 · 1.0.1
+
+### Added
+
+- **统一智能库文件识别与多选导入**：新增 `lib/library-import.js` 与 `POST /libraries/import`、`POST /artists/import` 接口（导入请求体上限提升至 32 MB）。桌面端「画师串」「角色 DNA」「标签超市」「参考库索引」的导入按钮现均支持按 JSON 内容自动识别 `画师库`、`角色库`、`标签库` 与 SillyTavern 世界书，并支持一次多选多个文件批量导入与即时刷新。
+- **「标签超市」多子库筛选与模板净标签插入**：多库目录顶部自动显示子库筛选条（含各库条数）；点击多行模板标签插入提示词时自动剥离 `> 标题` 注释行。
+- **「画师串」页面直导与格式兼容**：`lib/artists.js` 兼容 UTF-8 BOM、包装对象（`{ artists / entries / items / data }`）与字段别名（`positive`/`prompt`/`uc`/`title`/`order`），新增 `importArtistArchive` 支持界面直接导入画师库 JSON 并保留已有其他归档分组。
+
+### Changed
+
+- **「标签超市」宽容键名规范化**：`lib/market.js` 支持全角冒号 `：` 与中点 `·` 混合分隔（如 `背景：卧室` → `背景·卧室`），单段键名自动继承所属 `library.name` 作为分类前缀（如 `标签库 9.5·特征·精灵`），并兼容 SillyTavern 世界书直接导入；仍严格拦截空段、空值、重复 ID 与审核占位符。
+- **参考库索引多格式支持**：`lib/library.js` 的 `rebuildIndex` 与 `indexLibraryPayload` 不再仅限旧版 `附体*.json` 世界书，现同步识别 `kind: "tag"`（自动映射 `标签库9.5` / `常规模板5.25` / `扩展库5.4` / `SEX模板9.2` 或自定义库名）与 `kind: "character"`（同步索引 `同人库8.5` 供 `nai_resolve` 查询），并跳过数组类超大 JSON；`GET /lookup` 允许按任意已索引库过滤。
+- **离线验证扩展至 104 项**：新增标签键规范化、世界书转换、多格式 `rebuildIndex`、`POST /libraries/import` 与 `POST /artists/import` 回归测试。
+
 ## 2026-11-28 · 1.0.0
 
 ### Added

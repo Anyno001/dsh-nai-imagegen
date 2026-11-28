@@ -1,27 +1,21 @@
-## dsh-nai-imagegen v1.0.0
+## dsh-nai-imagegen v1.0.1
 
-桌面端（Desktop DSH）1.0.0 正式版：新增**关于页与自动更新**、**零依赖前端模块化构建**、**桌面端工作室级前端体验**，并完成全量后端安全与稳定性加固。
+全面升级**标签库 / 角色库 / 画师库导入程序**：桌面端任意导入入口均支持自动识别 JSON 类型与一次多选批量导入。
 
-### 关于页、检查更新与自动更新
+### 统一智能识别与多选导入
 
-- 导航栏新增「**关于**」页，发现新版本时自动亮起状态红点；支持一键检查更新、预览 Release Notes、实时进度条下载安装，以及安装完成后的重启生效提示条。
-- 支持两种安装形态：
-  1. **Git 克隆安装**：检测工作区干净状态后执行 `git fetch --tags` + `git merge --ff-only`，异常自动回滚。
-  2. **ZIP 发布包安装**：通过代理/可选镜像下载，强制校验 `SHA256SUMS.txt` 并防 Zip Slip 路径穿越，原子替换代码同时完整保留 `config*.json`、`_in`、`_out`、`logs`、`assets/thumbs`、`assets/full` 等用户数据，失败自动回滚。
-- 支持 24 小时后台自动检查（`autoCheckUpdate`）、可选自动静默应用（`autoApplyUpdate`）与镜像前缀（`updateMirror`），以及一键导出脱敏诊断报告（`GET /diagnostics`，不泄露任何 Key/Token）。
+- 新增 `POST /libraries/import` 与 `POST /artists/import`（导入体积上限提升至 32 MB），按 JSON 内容结构自动识别：
+  1. **标签库（`kind: "tag"` 或 SillyTavern 世界书）**：自动导入「标签超市」并同步生成 `标签库9.5` / `常规模板5.25` / `扩展库5.4` / `SEX模板9.2` 参考库 JSONL 索引。
+  2. **角色库（`kind: "character"`）**：自动导入「角色 DNA」，并同步写入 `同人库8.5` 供 `nai_resolve` 与参考库查询。
+  3. **画师库（数组或包装对象）**：直接通过界面导入「画师串」索引（保留已有其他归档分组，同名分组原地更新），无需再手动跑命令行脚本。
+- 桌面端「画师串」「角色 DNA」「标签超市」「参考库索引」导入按钮均支持 **一次多选多个 JSON 文件**（例如同时选中 `画师库.json`、`角色库.json`、`标签库.json`）。
 
-### 桌面端前端全面升级（零外部依赖）
+### 标签超市与参考库增强
 
-- **模块化构建流水线**：前端拆分为 `src/client/` 目录，通过纯 Node 打包脚本 `scripts/build-client.mjs` 生成预构建 `client.js`（`npm run build:client` / `npm run check:client`），依然零 `node_modules` 依赖。
-- **统一桌面端交互**：明暗主题一致的选择器弹窗、全局轻提示堆栈、`Ctrl+K` / `Cmd+K` 全局命令面板、大图库虚拟滚动网格。
-- **Inpaint 局部重绘升级**：支持 `Ctrl+Z` / `Ctrl+Y` 撤销重做、`1× / 1.5× / 2×` 画布缩放、实时跟随鼠标的画笔圈预览。
-- **宽屏桌面工作室**：宽屏下自动切换左侧图标导航栏（`≥1100px`）与出图/图库双栏 Split-Pane 布局（`≥920px`），窄侧边栏自动回退单栏。
-- **高效创作工具**：Prompt Token 估算栏 + `Ctrl+↑/↓` 权重微调（`1.2::tag::`）、编辑前后拖拽对比滑块（Before/After）、本次会话时间线（含 Prompt Diff 与一键回退）、图库内联检视抽屉。
-
-### 后端安全与稳定性加固
-
-- 抽出公共原子文件持久化/文件锁（`lib/json-store.js`）与数值边界约束（`lib/num.js`）。
-- 修复 `KeyPool.addKey` 更新同指纹条目后的 ID 索引、`buildPayload` 参数错误状态码透传、`ucPresetText`/`artistById` 隐式转 `0`、`<image_think>` 尺寸误解析、`png-meta.js` UTF-16LE 与截断 EXIF 处理、`importPresets` 结构校验、工具参数 `additionalProperties: false` 严格校验、`nai_read_image` 换行与非图校验等问题。
+- **宽容键名规范化**：兼容 `背景：卧室`、`动作/姿势/性爱：...` 等全角冒号 `：` 与中点 `·` 混合分隔；对无分隔符的单段键（如 `精灵`、`汉服`）自动继承所属库名作为分类前缀；仍严格拦截空段、空值、重复 ID 与未审核占位符。
+- **多子库顶部筛选条**：导入多库目录时可在「标签超市」顶部按子库一键切换与搜索；插入多行模板标签时自动剥离 `> 标题` 注释行，只写入干净的英文标签。
+- **参考库重建索引兼容新格式**：`rebuildIndex`（`POST /index` / `nai_index`）可直接识别目录中的 `标签库.json`、`角色库.json` 与 SillyTavern 世界书，同时自动跳过顶层数组类超大 JSON 文件。
+- **画师库解析增强**：支持 UTF-8 BOM、包装对象（`artists` / `entries` / `items` / `data`）及常见字段别名（`positive` / `prompt` / `uc` / `title` / `order`）。
 
 ### 安装与升级
 
@@ -34,11 +28,11 @@ dsh plugin --profile desktop add "<克隆后的绝对路径>"
 
 ### 分享版（附件）
 
-- `dsh-nai-imagegen-friend-v1.0.0.zip`：只有插件本体 + 安装说明，不含任何 token、画师串、作品预览。
+- `dsh-nai-imagegen-friend-v1.0.1.zip`：只有插件本体 + 安装说明，不含任何 token、画师串、作品预览。
 - `SHA256SUMS.txt`：发布包 SHA-256 校验文件，供自动更新器与手工核验使用。
 
 ### 验证
 
-- **101 项离线测试**（`npm run verify`）与 `npm run check:client` 全过（涵盖前端构建同步、中英文键值 100% 对齐、更新器 ETag/304/SHA256/Zip Slip/端到端升级回滚、`GET /about` 与 `GET /diagnostics` 脱敏断言）。
+- **104 项离线测试**（`npm run verify`）与 `npm run check:client` 全过，中英文 i18n 键值 100% 对齐。
 - 零外部运行时依赖，Node.js 22+
 - 许可证：MIT

@@ -646,5 +646,10 @@ module.exports = {
       aboutDiagCopied: 'Sanitized diagnostics copied to clipboard',
       aboutUpdateFoundToast: 'New version available',
       aboutAlreadyLatestToast: 'You are already on the latest version',
-      aboutUpdateDoneToast: 'Update staged — restart DSH to take effect'
+      aboutUpdateDoneToast: 'Update staged — restart DSH to take effect',
+      sideSmartImport: 'Import JSON',
+      sideSmartImportHint: 'Auto-detects artist, character, tag libraries & world books (multi-select supported)',
+      sideImporting: 'Importing…',
+      sideArtistImported: 'Artists imported',
+      sideImportSummary: 'Imported'
     }

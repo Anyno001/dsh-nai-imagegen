@@ -22,12 +22,13 @@ import { open, readdir, readFile, realpath, rm, stat, mkdir, writeFile } from 'n
 import { join, basename, extname, isAbsolute } from 'node:path'
 import { LIBRARIES, MODE_FIELDS, MODE_NAMES, load, outputDirOf, save, sourceDirOf, tokenOf } from './lib/config.js'
 import { DEFAULT_TOTAL_TIMEOUT_MS, DIRECTOR_TYPES, FREE_AREA, MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE, acceptForDecode, augmentImage, costWeight, encodeVibe, formatBalance, generate, insideFreeBand, legalAxis, noiseScheduleFor, persist, probe, proxyFor, readBaseImage, sniffImage, systemProxy, systemProxyInfo } from './lib/nai.js'
-import { listLibraries, lookup, rebuildIndex, resolveCharacter } from './lib/library.js'
+import { indexLibraryPayload, listLibraries, lookup, rebuildIndex, resolveCharacter } from './lib/library.js'
 import { digest, isWithin, safeJoin } from './lib/util.js'
 import { imageKind, readNaiImage } from './lib/png-meta.js'
 import { defineTool } from './lib/tool.js'
 import { createPool, fingerprintOf } from './lib/keypool.js'
-import { artistSourceOf, loadIndex, readArtistImage, searchArtists } from './lib/artists.js'
+import { artistSourceOf, importArtistArchive, loadIndex, readArtistImage, searchArtists } from './lib/artists.js'
+import { importAnyLibrary } from './lib/library-import.js'
 import { captionPage } from './lib/caption.js'
 import { maybeParseImageBlock, parseImageBlock } from './lib/format.js'
 import { looksLikeAnyPage, looksLikeComicPage, maybeParseComicPage, parseComicPage } from './lib/comic.js'
@@ -99,8 +100,8 @@ const MAX_GALLERY = 600
  * workbench accepts pictures up to 8 MB, which is ~10.7 MB once base64-encoded.
  */
 const MAX_IMAGE_BODY_BYTES = 12 * 1024 * 1024
-/** JSON ceiling for an imported character file or tag-market catalog. */
-const MAX_IMPORT_BODY_BYTES = 8 * 1024 * 1024
+/** JSON ceiling for an imported character file, artist archive, or tag-market catalog. */
+const MAX_IMPORT_BODY_BYTES = 32 * 1024 * 1024
 
 /** Required services: the HTTP carrier and the model-facing tool registry. */
 export const inject = ['webServer', 'tools']
@@ -4097,7 +4098,19 @@ export function apply(ctx) {
       if (method === 'POST' && route === '/market/import') {
         const body = await readJsonBody(req, MAX_IMPORT_BODY_BYTES)
         if (body.catalog === undefined || body.catalog === null) return sendJson(res, 400, { error: 'catalog is required' })
-        return sendJson(res, 200, await importMarket(body.catalog))
+        const fallbackName = typeof body.filename === 'string' && body.filename.trim() !== '' ? body.filename.replace(/\.json$/i, '') : undefined
+        const result = await importMarket(body.catalog, { fallbackName })
+        if (body.syncIndex !== false) {
+          try {
+            const config = await load()
+            const parsed = typeof body.catalog === 'string' ? JSON.parse(body.catalog.replace(/^\uFEFF/, '')) : body.catalog
+            const idx = await indexLibraryPayload(parsed, { libraryDir: config.libraryDir, sourceName: body.filename || 'market.json' })
+            if (idx.written.length > 0) result.written = idx.written
+          } catch {
+            // Syncing to the JSONL reference index is best-effort; market import itself succeeded.
+          }
+        }
+        return sendJson(res, 200, result)
       }
 
       if (method === 'GET' && route === '/market/export') {
@@ -4194,7 +4207,7 @@ export function apply(ctx) {
           200,
           await lookup(url.searchParams.get('q') ?? '', {
             libraryDir: config.libraryDir,
-            library: library !== undefined && LIBRARIES.includes(library) ? library : undefined,
+            library,
             limit: Math.min(40, Math.max(1, Number(url.searchParams.get('limit')) || 20)),
             maxChars: 4000
           })
@@ -4219,7 +4232,35 @@ export function apply(ctx) {
         return sendJson(res, 200, { ...result, indexed: await listLibraries(config.libraryDir) })
       }
 
+      // Smart unified library import: auto-detects 画师库 / 角色库 / 标签库 / SillyTavern world book.
+      if (method === 'POST' && route === '/libraries/import') {
+        const body = await readJsonBody(req, MAX_IMPORT_BODY_BYTES)
+        const config = await load()
+        const result = await importAnyLibrary({
+          payload: body.payload ?? body.catalog,
+          rawText: body.rawText,
+          filename: typeof body.filename === 'string' && body.filename.trim() !== '' ? body.filename : 'import.json',
+          config,
+          onDuplicate: body.onDuplicate,
+          syncIndex: body.syncIndex !== false
+        })
+        return sendJson(res, 200, result)
+      }
+
       // ------------------------------------------------------------ artists --
+      if (method === 'POST' && route === '/artists/import') {
+        const body = await readJsonBody(req, MAX_IMPORT_BODY_BYTES)
+        const config = await load()
+        const result = await importArtistArchive({
+          payload: body.payload,
+          rawText: body.rawText,
+          filePath: body.filePath,
+          filename: typeof body.filename === 'string' && body.filename.trim() !== '' ? body.filename : '画师库.json',
+          indexPath: config.artistIndex,
+          replace: body.replace === true
+        })
+        return sendJson(res, 200, result)
+      }
       if (method === 'GET' && route === '/artists') {
         const config = await load()
         // The merged view, so saved edits and 「我的画师串」 list like any archive.

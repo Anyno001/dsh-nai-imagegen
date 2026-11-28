@@ -651,5 +651,10 @@ module.exports = {
       aboutDiagCopied: '已复制脱敏诊断信息到剪贴板',
       aboutUpdateFoundToast: '发现新版本',
       aboutAlreadyLatestToast: '当前已是最新版本',
-      aboutUpdateDoneToast: '更新已应用，重启 DSH 后生效'
+      aboutUpdateDoneToast: '更新已应用，重启 DSH 后生效',
+      sideSmartImport: '导入库文件',
+      sideSmartImportHint: '自动识别画师库、角色库、标签库与世界书 JSON（支持一次多选）',
+      sideImporting: '导入中…',
+      sideArtistImported: '已导入画师库',
+      sideImportSummary: '已导入'
     }
