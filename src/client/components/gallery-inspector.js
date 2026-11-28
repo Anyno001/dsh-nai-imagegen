@@ -9,7 +9,7 @@ const { API, api } = require('../api.js')
 const { IMG_ATTR, copyTextToClipboard } = require('../dom/image-menu.js')
 const { formatBytes } = require('../utils/workbench.js')
 
-function GalleryInspector({ file, onOpenViewer, onEdit, onLoadMeta, onDelete, onCover, canCover, confirmKey, confirmThen, onToast, t }) {
+function GalleryInspector({ file, folders = [], onAssignFolder, onOpenViewer, onEdit, onLoadMeta, onDelete, onCover, canCover, confirmKey, confirmThen, onToast, t }) {
   const [meta, setMeta] = React.useState(null)
   const [loading, setLoading] = React.useState(false)
 
@@ -70,6 +70,24 @@ function GalleryInspector({ file, onOpenViewer, onEdit, onLoadMeta, onDelete, on
       )
     ),
     h('div', { className: 'nai-s-inspector-name nai-s-mono', title: file.name }, file.name),
+    folders.length > 0 && typeof onAssignFolder === 'function'
+      ? h(
+          'label',
+          { className: 'nai-s-row', style: { gap: 6 } },
+          h('span', { className: 'nai-s-label' }, t('folderAssignLabel')),
+          h(
+            'select',
+            {
+              className: 'nai-s-in',
+              style: { flex: 1, width: 'auto', height: 26 },
+              value: file.folderId ?? '',
+              onChange: (event) => onAssignFolder(file.name, event.target.value)
+            },
+            h('option', { value: '' }, t('folderUnfiled')),
+            folders.map((folder) => h('option', { key: folder.id, value: folder.id }, folder.name))
+          )
+        )
+      : null,
     h(
       'div',
       { className: 'nai-s-pills' },

@@ -18,6 +18,8 @@ const { CompareSlider } = require('./components/compare-slider.js')
 const { PromptTokenBar } = require('./components/prompt-tools.js')
 const { SessionTimeline } = require('./components/session-timeline.js')
 const { GalleryInspector } = require('./components/gallery-inspector.js')
+const { FolderBar } = require('./components/folder-bar.js')
+const { PreciseRefCard } = require('./components/precise-ref.js')
 const { AboutTab } = require('./tabs/about.js')
 
 function NaiPanel(props) {
@@ -105,6 +107,21 @@ function NaiPanel(props) {
   const [doctor, setDoctor] = React.useState(null)
   // ---- artist-string picker (sidebar) ----
   const [artistGroup, setArtistGroup] = React.useState('')
+  const [artistFolders, setArtistFolders] = React.useState([])
+  const [artistFolder, setArtistFolder] = React.useState('')
+  const artistFolderRef = React.useRef('')
+  artistFolderRef.current = artistFolder
+  const [galleryFolders, setGalleryFolders] = React.useState([])
+  const [galleryFolder, setGalleryFolder] = React.useState('')
+  const galleryFolderRef = React.useRef('')
+  galleryFolderRef.current = galleryFolder
+  const [preciseRefs, setPreciseRefs] = React.useState([])
+  const [marketMode, setMarketMode] = React.useState('local') // 'local' | 'danbooru'
+  const [dbQuery, setDbQuery] = React.useState('')
+  const [dbCategory, setDbCategory] = React.useState('')
+  const [dbTags, setDbTags] = React.useState([])
+  const [dbBusy, setDbBusy] = React.useState('')
+  const charEditorRef = React.useRef(null)
   const [stylePickerOpen, setStylePickerOpen] = React.useState(false)
   const [styleDetail, setStyleDetail] = React.useState(null)
   const styleSearch = React.useRef(null)
@@ -850,19 +867,64 @@ function NaiPanel(props) {
   const [newLabel, setNewLabel] = React.useState('')
 
   const artistReqSeq = React.useRef(0)
-  const loadArtists = React.useCallback(async (query, group) => {
+  const loadArtists = React.useCallback(async (query, group, folder) => {
     const seq = (artistReqSeq.current += 1)
+    const activeFolder = folder !== undefined ? folder : artistFolderRef.current
     try {
       const body = await api(
-        `/artists?limit=1000&q=${encodeURIComponent(query ?? '')}${group ? `&group=${encodeURIComponent(group)}` : ''}`
+        `/artists?limit=1000&q=${encodeURIComponent(query ?? '')}${group ? `&group=${encodeURIComponent(group)}` : ''}${activeFolder ? `&folder=${encodeURIComponent(activeFolder)}` : ''}`
       )
       if (seq !== artistReqSeq.current) return
       setArtists(body.artists ?? [])
       setArtistCount(body.count ?? 0)
+      if (Array.isArray(body.folders)) setArtistFolders(body.folders)
     } catch (err) {
       if (seq === artistReqSeq.current) setError(err.message)
     }
   }, [])
+
+  const onSaveArtistFolder = async (input) => {
+    setBusy('artist-folder')
+    setError('')
+    try {
+      const body = await api('/artists/folders/save', { method: 'POST', body: JSON.stringify(input) })
+      setArtistFolders(body.folders ?? [])
+      await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
+  const onDeleteArtistFolder = async (id) => {
+    setBusy('artist-folder')
+    setError('')
+    try {
+      const body = await api('/artists/folders/delete', { method: 'POST', body: JSON.stringify({ id }) })
+      setArtistFolders(body.folders ?? [])
+      const nextFolder = artistFolderRef.current === id ? '' : artistFolderRef.current
+      setArtistFolder(nextFolder)
+      await loadArtists(artistQuery, artistGroup, nextFolder)
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
+  const onAssignArtistFolder = async (ids, folderId) => {
+    setBusy('artist-folder')
+    setError('')
+    try {
+      const body = await api('/artists/folders/assign', { method: 'POST', body: JSON.stringify({ ids, folderId }) })
+      setArtistFolders(body.folders ?? [])
+      await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+      pushToast(t('folderMoved'), 'ok')
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
 
   React.useEffect(() => {
     loadArtists('')
@@ -1421,11 +1483,12 @@ function NaiPanel(props) {
   }
 
   const galleryLoadingRef = React.useRef(false)
-  const loadGallery = React.useCallback(async (offset = 0, append = false) => {
+  const loadGallery = React.useCallback(async (offset = 0, append = false, folderArg) => {
     if (append && galleryLoadingRef.current) return
     if (append) galleryLoadingRef.current = true
+    const activeFolder = folderArg !== undefined ? folderArg : galleryFolderRef.current
     try {
-      const body = await api(`/gallery?limit=60&offset=${offset}`)
+      const body = await api(`/gallery?limit=60&offset=${offset}${activeFolder ? `&folder=${encodeURIComponent(activeFolder)}` : ''}`)
       const files = Array.isArray(body.files) ? body.files : []
       setGalleryList((prev) => {
         if (!append) return files
@@ -1433,6 +1496,7 @@ function NaiPanel(props) {
         const seen = new Set(base.map((row) => row.name))
         return [...base, ...files.filter((row) => !seen.has(row.name))]
       })
+      if (Array.isArray(body.folders)) setGalleryFolders(body.folders)
       setGalleryTotal(Number(body.total ?? files.length) || 0)
       setGalleryStats(await api('/gallery/stats').catch(() => null))
     } catch (err) {
@@ -1442,6 +1506,50 @@ function NaiPanel(props) {
       if (append) galleryLoadingRef.current = false
     }
   }, [])
+  const onSaveGalleryFolder = async (input) => {
+    setBusy('gallery')
+    setError('')
+    try {
+      const body = await api('/gallery/folders/save', { method: 'POST', body: JSON.stringify(input) })
+      setGalleryFolders(body.folders ?? [])
+      await loadGallery(0, false, galleryFolderRef.current)
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
+  const onDeleteGalleryFolder = async (id) => {
+    setBusy('gallery')
+    setError('')
+    try {
+      const body = await api('/gallery/folders/delete', { method: 'POST', body: JSON.stringify({ id }) })
+      setGalleryFolders(body.folders ?? [])
+      const nextFolder = galleryFolderRef.current === id ? '' : galleryFolderRef.current
+      setGalleryFolder(nextFolder)
+      await loadGallery(0, false, nextFolder)
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
+  const onAssignGalleryFolder = async (names, folderId) => {
+    if (!Array.isArray(names) || names.length === 0) return
+    setBusy('gallery')
+    setError('')
+    try {
+      const body = await api('/gallery/folders/assign', { method: 'POST', body: JSON.stringify({ names, folderId }) })
+      setGalleryFolders(body.folders ?? [])
+      setGallerySel([])
+      await loadGallery(0, false, galleryFolderRef.current)
+      pushToast(t('folderMoved'), 'ok')
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
   React.useEffect(() => {
     if (side && sideNav === 'gallery' && galleryList === null) loadGallery(0, false)
   }, [side, sideNav, galleryList])
@@ -1587,9 +1695,10 @@ function NaiPanel(props) {
   const artistOverride = () => {
     if (artistText === null || artistText.forId !== activeStyleId || styleDetail === null) return undefined
     const pos = String(artistText.positivePrompt ?? '')
+    const suf = String(artistText.positiveSuffix ?? '')
     const neg = String(artistText.negativePrompt ?? '')
-    if (pos === String(styleDetail.positivePrompt ?? '') && neg === String(styleDetail.negativePrompt ?? '')) return undefined
-    return { positivePrompt: pos, negativePrompt: neg }
+    if (pos === String(styleDetail.positivePrompt ?? '') && suf === String(styleDetail.positiveSuffix ?? '') && neg === String(styleDetail.negativePrompt ?? '')) return undefined
+    return { positivePrompt: pos, positiveSuffix: suf, negativePrompt: neg }
   }
   /** Fields every sidebar render adds on top of what the page sends. */
   const sideExtras = () => {
@@ -1607,6 +1716,18 @@ function NaiPanel(props) {
     const names = vibeNames()
     if (names.length > 0) {
       out.vibes = names.map((file) => ({ file, strength: vibeStrength, info: vibeInfo }))
+    }
+    if (preciseRefs.length > 0) {
+      out.preciseRefs = preciseRefs.map((row) => ({
+        ...(row.dataUrl ? { dataUrl: row.dataUrl } : {}),
+        ...(row.characterId ? { characterId: row.characterId } : {}),
+        ...(row.galleryName ? { galleryName: row.galleryName } : {}),
+        label: row.label ?? '',
+        type: row.type ?? 'character',
+        strength: Number(row.strength ?? 1),
+        fidelity: Number(row.fidelity ?? 1),
+        preferSameOutfit: row.preferSameOutfit === true
+      }))
     }
     return out
   }
@@ -2021,7 +2142,14 @@ function NaiPanel(props) {
   const editCharacter = (character) => {
     setAiEditText('')
     setAiEditNote('')
+    if (charEdit?.id === character.id) {
+      setCharEdit(null)
+      return
+    }
     setCharEdit({ ...character, keywordsText: (character.keywords ?? []).join(', '), variableFeatures: (character.variableFeatures ?? []).map((row) => ({ ...row })) })
+    setTimeout(() => {
+      charEditorRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+    }, 40)
   }
   const onSaveCharacter = () => {
     if (charEdit === null) return
@@ -2262,17 +2390,62 @@ function NaiPanel(props) {
     capFocus.current = { field, start: event.target.selectionStart, end: event.target.selectionEnd }
   }
 
+  // ---- Danbooru live search & sync (inside Tag Market) ----
+  const onSearchDanbooru = React.useCallback(async (q = dbQuery, cat = dbCategory) => {
+    setDbBusy('search')
+    setError('')
+    try {
+      const body = await api(
+        `/market/danbooru/search?q=${encodeURIComponent(q ?? '')}${cat !== '' ? `&category=${encodeURIComponent(cat)}` : ''}&limit=50`
+      )
+      setDbTags(body.tags ?? [])
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setDbBusy('')
+    }
+  }, [dbQuery, dbCategory])
+  const onSyncDanbooru = async () => {
+    setDbBusy('sync')
+    setError('')
+    try {
+      const body = await api('/market/danbooru/sync', { method: 'POST', body: JSON.stringify({ perCategory: 60 }) })
+      await loadMarket()
+      setMarketMode('local')
+      const msg = `${t('danbooruSynced')}（+${body.added ?? body.count ?? 0}）`
+      setNotice(msg)
+      pushToast(msg, 'ok')
+    } catch (err) {
+      setError(routeError(err))
+      pushToast(routeError(err), 'bad')
+    } finally {
+      setDbBusy('')
+    }
+  }
+  React.useEffect(() => {
+    if (side && marketMode === 'danbooru' && dbTags.length === 0 && dbBusy === '') {
+      onSearchDanbooru('', '')
+    }
+  }, [side, marketMode])
+
   // ---- per-render artist text ----
   const openArtistText = () => {
     if (styleDetail === null || !(activeStyleId >= 0)) return
     if (artistText === null || artistText.forId !== activeStyleId) {
-      setArtistText({ forId: activeStyleId, name: String(styleDetail.name ?? ''), positivePrompt: String(styleDetail.positivePrompt ?? ''), negativePrompt: String(styleDetail.negativePrompt ?? '') })
+      setArtistText({
+        forId: activeStyleId,
+        name: String(styleDetail.name ?? ''),
+        positivePrompt: String(styleDetail.positivePrompt ?? ''),
+        positiveSuffix: String(styleDetail.positiveSuffix ?? ''),
+        negativePrompt: String(styleDetail.negativePrompt ?? ''),
+        folderId: String(styleDetail.folderId ?? '')
+      })
     }
     setArtEditOpen((open) => !open)
   }
   const refreshStyle = async (id) => {
     await refreshStatus()
-    loadArtists(artistQuery, artistGroup)
+    loadArtists(artistQuery, artistGroup, artistFolderRef.current)
     try {
       setStyleDetail(await api(`/artist?id=${id}`))
     } catch {
@@ -2291,7 +2464,9 @@ function NaiPanel(props) {
           ...(asNew ? {} : { id: activeStyleId }),
           name: asNew && name === String(styleDetail?.name ?? '') ? `${name} · ${t('sideArtCopy')}` : name,
           positivePrompt: artistText.positivePrompt,
-          negativePrompt: artistText.negativePrompt
+          positiveSuffix: artistText.positiveSuffix ?? '',
+          negativePrompt: artistText.negativePrompt,
+          ...(artistText.folderId !== undefined ? { folderId: artistText.folderId } : {})
         })
       })
       setArtistText(null)
@@ -2307,7 +2482,7 @@ function NaiPanel(props) {
   }
   /** 打开「新建画师串」：给一张空草稿，保存后自动选中它。 */
   const openNewArtist = () => {
-    setNewArtistDraft({ name: '', positivePrompt: '', negativePrompt: '' })
+    setNewArtistDraft({ name: '', positivePrompt: '', positiveSuffix: '', negativePrompt: '', folderId: artistFolder && artistFolder !== '__unfiled__' ? artistFolder : '' })
     setStylePickerOpen(false)
   }
   /** 保存这张新建草稿；`useNow` 为真时顺手把它设为当前画师串。 */
@@ -2318,7 +2493,7 @@ function NaiPanel(props) {
       setError(t('sideArtNameNeeded'))
       return
     }
-    if (String(newArtistDraft.positivePrompt ?? '').trim() === '') {
+    if (String(newArtistDraft.positivePrompt ?? '').trim() === '' && String(newArtistDraft.positiveSuffix ?? '').trim() === '') {
       setError(t('sideArtPromptNeeded'))
       return
     }
@@ -2330,11 +2505,13 @@ function NaiPanel(props) {
         body: JSON.stringify({
           name,
           positivePrompt: newArtistDraft.positivePrompt,
-          negativePrompt: newArtistDraft.negativePrompt
+          positiveSuffix: newArtistDraft.positiveSuffix ?? '',
+          negativePrompt: newArtistDraft.negativePrompt,
+          ...(newArtistDraft.folderId ? { folderId: newArtistDraft.folderId } : {})
         })
       })
       setNewArtistDraft(null)
-      await loadArtists(artistQuery, artistGroup)
+      await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
       if (Number.isFinite(Number(body.id)) && useNow) {
         await onPickArtist(Number(body.id))
         await refreshStyle(Number(body.id))
@@ -3011,7 +3188,7 @@ function NaiPanel(props) {
             'div',
             { className: 'nai-s-stylebar-acts' },
             styleOn && styleDetail
-              ? btn(t('sideArtText'), openArtistText, { kind: 'ghost', size: 's', pressed: artEditOpen && sideNav === where ? 'true' : 'false', title: t('sideArtTextHint') })
+              ? btn(artEditOpen && sideNav === where ? t('sideArtTextClose') : t('sideArtText'), openArtistText, { kind: 'ghost', size: 's', pressed: artEditOpen && sideNav === where ? 'true' : 'false', title: t('sideArtTextHint') })
               : null,
             styleOn ? btn(t('sideStyleRemove'), () => onPickArtist(-1), { kind: 'ghost', size: 's', disabled: busy === 'artist:-1' }) : null,
             btn(
@@ -3027,16 +3204,39 @@ function NaiPanel(props) {
               { className: 'nai-s-artedit' },
               h('p', { className: 'nai-s-hint' }, t('sideArtTextHint')),
               h(
-                'label',
-                { className: 'nai-s-field' },
-                h('span', { className: 'nai-s-label' }, t('sideArtName')),
-                h('input', { className: 'nai-s-in', value: artistText.name ?? '', onChange: (event) => setArtistText({ ...artistText, name: event.target.value }) })
+                'div',
+                { className: artistFolders.length > 0 ? 'nai-s-grid' : undefined },
+                h(
+                  'label',
+                  { className: 'nai-s-field' },
+                  h('span', { className: 'nai-s-label' }, t('sideArtName')),
+                  h('input', { className: 'nai-s-in', value: artistText.name ?? '', onChange: (event) => setArtistText({ ...artistText, name: event.target.value }) })
+                ),
+                artistFolders.length > 0
+                  ? h(
+                      'label',
+                      { className: 'nai-s-field' },
+                      h('span', { className: 'nai-s-label' }, t('folderAssignLabel')),
+                      h(
+                        'select',
+                        { className: 'nai-s-in', value: artistText.folderId ?? '', onChange: (event) => setArtistText({ ...artistText, folderId: event.target.value }) },
+                        h('option', { value: '' }, t('folderUnfiled')),
+                        artistFolders.map((f) => h('option', { key: f.id, value: f.id }, f.name))
+                      )
+                    )
+                  : null
               ),
               h(
                 'label',
                 { className: 'nai-s-field' },
                 h('span', { className: 'nai-s-label' }, t('sideArtPositive')),
                 h('textarea', { className: 'nai-s-in nai-s-mono', rows: 4, spellCheck: false, value: artistText.positivePrompt, onChange: (event) => setArtistText({ ...artistText, positivePrompt: event.target.value }) })
+              ),
+              h(
+                'label',
+                { className: 'nai-s-field' },
+                h('span', { className: 'nai-s-label' }, t('sideArtSuffix')),
+                h('textarea', { className: 'nai-s-in nai-s-mono', rows: 2, spellCheck: false, placeholder: t('sideArtSuffixPh'), value: artistText.positiveSuffix ?? '', onChange: (event) => setArtistText({ ...artistText, positiveSuffix: event.target.value }) })
               ),
               h(
                 'label',
@@ -4026,13 +4226,126 @@ function NaiPanel(props) {
         status?.transparentBackground === true && /^nai-diffusion-5/.test(String(status?.model))
           ? h('button', { type: 'button', className: 'nai-s-pill', 'data-tone': 'warn', title: t('sideTransparentOffHint'), onClick: onToggleTransparent, disabled: busy === 'transparent' }, `${t('sideTransparent')} ×`)
           : null,
-        artistOverride() !== undefined ? h('span', { className: 'nai-s-pill', 'data-tone': 'warn' }, t('sideArtOverrideOn')) : null
+        artistOverride() !== undefined ? h('span', { className: 'nai-s-pill', 'data-tone': 'warn' }, t('sideArtOverrideOn')) : null,
+        preciseRefs.length > 0
+          ? h('span', { className: 'nai-s-pill', 'data-tone': 'warn' }, `${t('preciseRefPill')} ×${preciseRefs.length} (+${preciseRefs.length * 5} Anlas)`)
+          : null
+      ),
+      panelCard(
+        t('preciseRefTitle'),
+        preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'),
+        false,
+        h(PreciseRefCard, {
+          model: form?.model ?? status?.model ?? '',
+          refs: preciseRefs,
+          onChange: setPreciseRefs,
+          characters: charList,
+          shots,
+          t
+        })
       ),
       panelCard(
         t('sideMarket'),
-        catalog ? `${marketEntries.length} ${t('sideMarketTags')}` : t('sideMarketNone'),
+        marketMode === 'danbooru'
+          ? `Danbooru · ${dbTags.length}`
+          : catalog
+            ? `${marketEntries.length} ${t('sideMarketTags')}`
+            : t('sideMarketNone'),
         false,
-        catalog === null
+        h(
+          'div',
+          { className: 'nai-s-row', style: { marginBottom: 6 } },
+          seg(marketMode, setMarketMode, [
+            ['local', t('danbooruLocalTab')],
+            ['danbooru', t('danbooruOnlineTab')]
+          ]),
+          h('span', { className: 'nai-s-sp' }),
+          btn(dbBusy === 'sync' ? t('danbooruSyncing') : t('danbooruSyncBtn'), onSyncDanbooru, {
+            size: 's',
+            kind: 'ghost',
+            disabled: dbBusy !== ''
+          })
+        ),
+        marketMode === 'danbooru'
+          ? h(
+              'div',
+              { className: 'nai-s-market' },
+              h(
+                'form',
+                {
+                  className: 'nai-s-row',
+                  onSubmit: (event) => {
+                    event.preventDefault()
+                    onSearchDanbooru(dbQuery, dbCategory)
+                  }
+                },
+                h('input', {
+                  className: 'nai-s-in',
+                  style: { flex: 1, width: 'auto' },
+                  type: 'search',
+                  placeholder: t('danbooruSearchPh'),
+                  value: dbQuery,
+                  onChange: (event) => setDbQuery(event.target.value)
+                }),
+                h(
+                  'button',
+                  { type: 'submit', className: 'nai-s-btn', 'data-kind': 'primary', 'data-size': 's', disabled: dbBusy !== '' },
+                  dbBusy === 'search' ? t('sideSearching') : t('sideSearch')
+                )
+              ),
+              h(
+                'div',
+                { className: 'nai-s-market-tabs', role: 'group' },
+                [
+                  ['', t('danbooruCatAll')],
+                  ['0', t('danbooruCat0')],
+                  ['4', t('danbooruCat4')],
+                  ['3', t('danbooruCat3')],
+                  ['1', t('danbooruCat1')],
+                  ['5', t('danbooruCat5')]
+                ].map(([catVal, catLabel]) =>
+                  h(
+                    'button',
+                    {
+                      key: catVal || 'all',
+                      type: 'button',
+                      className: 'nai-s-chip',
+                      'aria-pressed': dbCategory === catVal ? 'true' : 'false',
+                      onClick: () => {
+                        setDbCategory(catVal)
+                        onSearchDanbooru(dbQuery, catVal)
+                      }
+                    },
+                    catLabel
+                  )
+                )
+              ),
+              dbTags.length === 0
+                ? h('div', { className: 'nai-s-empty' }, dbBusy === 'search' ? t('sideSearching') : t('sideNoHits'))
+                : h(
+                    'div',
+                    { className: 'nai-s-market-grid' },
+                    dbTags.map((row) => {
+                      const countText = row.postCount >= 1000 ? `${(row.postCount / 1000).toFixed(row.postCount >= 10000 ? 0 : 1)}k` : String(row.postCount)
+                      return h(
+                        'button',
+                        {
+                          key: `${row.id}-${row.rawName}`,
+                          type: 'button',
+                          className: 'nai-s-tag',
+                          title: `${row.categoryLabel} · ${row.rawName} (${row.postCount} posts)`,
+                          'aria-pressed': tagInCaption(row.tag) ? 'true' : 'false',
+                          onMouseDown: (event) => event.preventDefault(),
+                          onClick: () => toggleTag(row.tag)
+                        },
+                        h('b', null, row.tag, h('span', { className: 'nai-s-db-count' }, countText)),
+                        h('i', null, row.categoryLabel)
+                      )
+                    })
+                  ),
+              h('p', { className: 'nai-s-hint' }, t('danbooruHint'))
+            )
+          : catalog === null
           ? h('p', { className: 'nai-s-hint' }, market?.error ?? t('sideMarketEmpty'))
           : h(
               'div',
@@ -4474,8 +4787,8 @@ function NaiPanel(props) {
       if (!line) return ''
       return line.replace(/^\s*-\s*[^:：]+[:：]\s*/, '').trim()
     }
-    const libViewShown = !hasBooks && libView === 'books' ? 'artists' : libView
-    /** The reference-library index card: in 参考库 when it has entries, in 设置 when it is empty. */
+    const libViewShown = libView === 'chars' ? 'chars' : 'artists'
+    /** The reference-library index card (Agent background index): lives in Settings. */
     const indexCard = () =>
       panelCard(
         t('sideIndexCard'),
@@ -4493,13 +4806,213 @@ function NaiPanel(props) {
           h('input', { ref: smartImportInput, type: 'file', accept: 'application/json,.json', multiple: true, hidden: true, onChange: onMarketImport })
         )
       )
+    const charEditorCard =
+      charEdit !== null
+        ? h(
+            'div',
+            { ref: charEditorRef, className: charEdit.id ? 'nai-s-editor nai-s-char-inline-edit' : 'nai-s-editor' },
+            h('div', { className: 'nai-s-editor-title' }, charEdit.id ? t('sideCharEdit') : t('sideCharNew'), charEdit.notes ? h('span', { className: 'nai-s-badge' }, t('sideDnaDraft')) : null),
+            charEdit.notes ? h('p', { className: 'nai-s-hint' }, charEdit.notes) : null,
+            charEdit.id
+              ? (() => {
+                  const saved = (charDoc?.characters ?? []).find((row) => row.id === charEdit.id) ?? charEdit
+                  const variants = (saved.variableFeatures ?? []).map((variant, at) => ({ variant, at })).filter(({ variant }) => wbPromptTags(variant.prompt) !== '')
+                  return h(
+                    'div',
+                    { className: 'nai-s-cover' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'nai-s-cover-art',
+                        'aria-label': saved.hasCover ? t('sideCharPreview') : t('sideCharRef'),
+                        onClick: saved.hasCover ? () => openCharacterPreview(saved.id) : undefined,
+                        disabled: !saved.hasCover
+                      },
+                      saved.hasCover
+                        ? h('img', { src: `${API}/character-image?id=${encodeURIComponent(saved.id)}&v=${encodeURIComponent(saved.coverVersion ?? '')}`, alt: '' })
+                        : h('span', { className: 'nai-s-swatch', 'data-blank': '1' }, t('sideCharRefNone')),
+                      saved.hasCover
+                        ? [
+                            h('span', { key: 'scrim', className: 'nai-s-cover-scrim' }),
+                            h(
+                              'span',
+                              { key: 'text', className: 'nai-s-cover-text' },
+                              h('span', { className: 'nai-s-cover-title' }, saved.name),
+                              h('span', { className: 'nai-s-cover-sub' }, [wbPromptTags(saved.fixedFeatures).slice(0, 60) || null, saved.coverVersion ? new Date(saved.coverVersion).toLocaleDateString() : null].filter(Boolean).join(' · '))
+                            ),
+                            h('span', { key: 'zoom', className: 'nai-s-cover-zoom' }, '⤢')
+                          ]
+                        : null
+                    ),
+                    h(
+                      'div',
+                      { className: 'nai-s-cover-body' },
+                      h(
+                        'div',
+                        { className: 'nai-s-row' },
+                        variants.length > 0
+                          ? h(
+                              'select',
+                              { className: 'nai-s-in', style: { width: 'auto', maxWidth: '52%', height: 26 }, value: charRefVariant, onChange: (event) => setCharRefVariant(event.target.value) },
+                              h('option', { value: '' }, t('sideCharRefVariantNone')),
+                              variants.map(({ variant, at }) => h('option', { key: at, value: String(at) }, variant.name || `#${at + 1}`))
+                            )
+                          : null,
+                        h(
+                          'label',
+                          { className: 'nai-s-check-inline' },
+                          h('input', { type: 'checkbox', checked: charRefArtist, onChange: (event) => setCharRefArtist(event.target.checked) }),
+                          t('sideCharRefArtist')
+                        )
+                      ),
+                      h(
+                        'div',
+                        { className: 'nai-s-row' },
+                        btn(busy === `charprev:${saved.id}` ? `${t('sideCharRefRunning')} ${elapsed}s` : t('sideCharRefGen'), () => onCharPreview(saved.id, { variant: charRefVariant, useArtist: charRefArtist }), {
+                          kind: 'primary',
+                          size: 's',
+                          disabled: busy !== ''
+                        }),
+                        shots[0] ? btn(t('sideCharRefLatest'), () => charCall('/characters/cover', { id: saved.id, from: shots[0].name }), { kind: 'ghost', size: 's' }) : null,
+                        saved.hasCover ? btn(t('sideCharRefRemove'), () => charCall('/characters/cover/delete', { id: saved.id }), { kind: 'ghost', size: 's' }) : null
+                      ),
+                      h('p', { className: 'nai-s-hint' }, t('sideCharRefHint'))
+                    )
+                  )
+                })()
+              : null,
+            h(
+              'div',
+              { className: 'nai-s-grid' },
+              h('label', { className: 'nai-s-field' }, h('span', { className: 'nai-s-label' }, t('sideCharName')), h('input', { className: 'nai-s-in', value: charEdit.name, onChange: (event) => setCharEdit({ ...charEdit, name: event.target.value }) })),
+              h(
+                'label',
+                { className: 'nai-s-field' },
+                h('span', { className: 'nai-s-label' }, t('sideCharGroup')),
+                h('select', { className: 'nai-s-in', value: charEdit.groupId, onChange: (event) => setCharEdit({ ...charEdit, groupId: event.target.value }) }, (charDoc?.groups ?? []).map((group) => h('option', { key: group.id, value: group.id }, group.name)))
+              )
+            ),
+            h(
+              'label',
+              { className: 'nai-s-field' },
+              h('span', { className: 'nai-s-label' }, t('sideCharKeywords')),
+              h('input', { className: 'nai-s-in', placeholder: 'miku, 初音, /hatsune\\s*miku/i', value: charEdit.keywordsText, onChange: (event) => setCharEdit({ ...charEdit, keywordsText: event.target.value }) }),
+              h('span', { className: 'nai-s-hint' }, t('sideCharKeywordsHint'))
+            ),
+            h(
+              'label',
+              { className: 'nai-s-field' },
+              h('span', { className: 'nai-s-label' }, t('sideCharDna')),
+              h('textarea', { className: 'nai-s-in nai-s-mono', rows: 4, spellCheck: false, value: charEdit.fixedFeatures, onChange: (event) => setCharEdit({ ...charEdit, fixedFeatures: event.target.value }) }),
+              h('span', { className: 'nai-s-hint' }, t('sideCharDnaHint'))
+            ),
+            h(
+              'div',
+              { className: 'nai-s-field' },
+              h('span', { className: 'nai-s-label' }, t('sideCharAiEdit')),
+              h('textarea', {
+                className: 'nai-s-in',
+                rows: 2,
+                placeholder: t('sideCharAiPh'),
+                value: aiEditText,
+                onChange: (event) => setAiEditText(event.target.value)
+              }),
+              h(
+                'div',
+                { className: 'nai-s-row' },
+                btn(busy === 'aiedit' ? t('sideCharAiRunning') : t('sideCharAiRun'), onAiEditCharacter, {
+                  kind: 'primary',
+                  size: 's',
+                  disabled: busy === 'aiedit' || String(aiEditText).trim() === '' || llmInfo?.available === false
+                })
+              ),
+              aiEditNote !== ''
+                ? h('p', { className: 'nai-s-hint' }, aiEditNote)
+                : h(
+                    'span',
+                    { className: 'nai-s-hint' },
+                    llmInfo?.available === false ? `${t('sideLlmOff')}：${llmInfo.reason ?? ''}` : t('sideCharAiHint')
+                  )
+            ),
+            h('div', { className: 'nai-s-label' }, t('sideCharVariable')),
+            (charEdit.variableFeatures ?? []).map((row, index) =>
+              h(
+                'div',
+                { key: index, className: 'nai-s-varrow' },
+                h('input', {
+                  className: 'nai-s-in',
+                  placeholder: t('sideCharVarName'),
+                  value: row.name,
+                  onChange: (event) => setCharEdit({ ...charEdit, variableFeatures: charEdit.variableFeatures.map((item, at) => (at === index ? { ...item, name: event.target.value } : item)) })
+                }),
+                h('textarea', {
+                  className: 'nai-s-in nai-s-mono',
+                  rows: 2,
+                  spellCheck: false,
+                  placeholder: t('sideCharVarPrompt'),
+                  value: row.prompt,
+                  onChange: (event) => setCharEdit({ ...charEdit, variableFeatures: charEdit.variableFeatures.map((item, at) => (at === index ? { ...item, prompt: event.target.value } : item)) })
+                }),
+                btn('×', () => setCharEdit({ ...charEdit, variableFeatures: charEdit.variableFeatures.filter((_, at) => at !== index) }), { kind: 'ghost', size: 's', title: t('sideRemove') })
+              )
+            ),
+            h('div', null, btn(`＋ ${t('sideCharVarAdd')}`, () => setCharEdit({ ...charEdit, variableFeatures: [...(charEdit.variableFeatures ?? []), { name: '', prompt: '' }] }), { kind: 'ghost', size: 's' })),
+            h(
+              'label',
+              { className: 'nai-s-field' },
+              h('span', { className: 'nai-s-label' }, t('sideCharNegative')),
+              h('input', { className: 'nai-s-in nai-s-mono', spellCheck: false, value: charEdit.negative ?? '', onChange: (event) => setCharEdit({ ...charEdit, negative: event.target.value }) })
+            ),
+            h(
+              'div',
+              { className: 'nai-s-row' },
+              h(
+                'label',
+                { className: 'nai-s-check-inline' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: charEdit.matchOverrides !== null && charEdit.matchOverrides !== undefined,
+                  onChange: (event) => setCharEdit({ ...charEdit, matchOverrides: event.target.checked ? { caseSensitive: false, matchWholeWords: false } : null })
+                }),
+                t('sideCharOwnRules')
+              ),
+              charEdit.matchOverrides
+                ? [
+                    h(
+                      'label',
+                      { key: 'cs', className: 'nai-s-check-inline' },
+                      h('input', { type: 'checkbox', checked: charEdit.matchOverrides.caseSensitive === true, onChange: (event) => setCharEdit({ ...charEdit, matchOverrides: { ...charEdit.matchOverrides, caseSensitive: event.target.checked } }) }),
+                      t('sideCharCase')
+                    ),
+                    h(
+                      'label',
+                      { key: 'ww', className: 'nai-s-check-inline' },
+                      h('input', { type: 'checkbox', checked: charEdit.matchOverrides.matchWholeWords === true, onChange: (event) => setCharEdit({ ...charEdit, matchOverrides: { ...charEdit.matchOverrides, matchWholeWords: event.target.checked } }) }),
+                      t('sideCharWhole')
+                    )
+                  ]
+                : null
+            ),
+            h(
+              'div',
+              { className: 'nai-s-row' },
+              btn(t('save'), onSaveCharacter, { kind: 'primary', size: 's', disabled: busy === 'char:/characters/save' }),
+              btn(t('sideCancel'), () => setCharEdit(null), { kind: 'ghost', size: 's' }),
+              h('span', { className: 'nai-s-sp' }),
+              charEdit.id
+                ? btn(confirmKey === `char:${charEdit.id}` ? t('sideConfirmDelete') : t('keyRemove'), () => confirmThen(`char:${charEdit.id}`, () => charCall('/characters/delete', { id: charEdit.id }, () => setCharEdit(null))), { kind: 'danger', size: 's' })
+                : null
+            )
+          )
+        : null
+
     const libraryPane = h(
       'div',
       { className: 'nai-s-pane', hidden: sideNav !== 'library' },
       seg(libViewShown, setLibView, [
         ['artists', t('artist')],
-        ['chars', t('sideChars')],
-        ...(hasBooks ? [['books', t('sideBooks')]] : [])
+        ['chars', t('sideChars')]
       ]),
       // artist strings
       h(
@@ -4576,6 +5089,19 @@ function NaiPanel(props) {
               h(
                 'label',
                 { className: 'nai-s-field' },
+                h('span', { className: 'nai-s-label' }, t('sideArtSuffix')),
+                h('textarea', {
+                  className: 'nai-s-in nai-s-mono',
+                  rows: 2,
+                  spellCheck: false,
+                  placeholder: t('sideArtSuffixPh'),
+                  value: newArtistDraft.positiveSuffix ?? '',
+                  onChange: (event) => setNewArtistDraft({ ...newArtistDraft, positiveSuffix: event.target.value })
+                })
+              ),
+              h(
+                'label',
+                { className: 'nai-s-field' },
                 h('span', { className: 'nai-s-label' }, t('sideArtNegative')),
                 h('textarea', {
                   className: 'nai-s-in nai-s-mono',
@@ -4585,6 +5111,19 @@ function NaiPanel(props) {
                   onChange: (event) => setNewArtistDraft({ ...newArtistDraft, negativePrompt: event.target.value })
                 })
               ),
+              artistFolders.length > 0
+                ? h(
+                    'label',
+                    { className: 'nai-s-field' },
+                    h('span', { className: 'nai-s-label' }, t('folderAssignLabel')),
+                    h(
+                      'select',
+                      { className: 'nai-s-in', value: newArtistDraft.folderId ?? '', onChange: (event) => setNewArtistDraft({ ...newArtistDraft, folderId: event.target.value }) },
+                      h('option', { value: '' }, t('folderUnfiled')),
+                      artistFolders.map((f) => h('option', { key: f.id, value: f.id }, f.name))
+                    )
+                  )
+                : null,
               h(
                 'div',
                 { className: 'nai-s-row' },
@@ -4599,6 +5138,20 @@ function NaiPanel(props) {
               )
             )
           : null,
+        h(FolderBar, {
+          folders: artistFolders,
+          active: artistFolder,
+          onSelect: (fid) => {
+            setArtistFolder(fid)
+            loadArtists(artistQuery, artistGroup, fid)
+          },
+          onSaveFolder: onSaveArtistFolder,
+          onDeleteFolder: onDeleteArtistFolder,
+          confirmKey,
+          confirmThen,
+          busy: busy === 'artist-folder',
+          t
+        }),
         groupChips(),
         h('div', { className: 'nai-s-hint' }, `${t('artistCount')} ${artistTotal} · ${t('artistCurrent')}：${styleOn ? styleName : t('artistNone')}`),
         artistTotal === 0
@@ -4613,132 +5166,41 @@ function NaiPanel(props) {
               { className: 'nai-s-artists' },
               artists.map((row) =>
                 h(
-                  'button',
-                  {
-                    key: row.id,
-                    type: 'button',
-                    className: 'nai-s-artist',
-                    title: row.name,
-                    'aria-pressed': activeStyleId === row.id ? 'true' : 'false',
-                    ref: activeStyleId === row.id ? selectedArtistRow : undefined,
-                    disabled: busy === `artist:${row.id}`,
-                    onClick: () => onPickArtist(row.id)
-                  },
-                  row.hasThumb || row.hasImage || row.hasCover
-                    ? h('img', { src: `${API}/artist-image?id=${row.id}&thumb=1${row.coverVersion ? `&v=${encodeURIComponent(row.coverVersion)}` : ''}`, alt: '', loading: 'lazy' })
-                    : swatch(row.name, row.group),
-                  h('span', { className: 'nai-s-artist-name' }, row.name, h('span', { className: 'nai-s-mono', style: { display: 'block', color: 'var(--ink4)' } }, `#${row.id}`))
+                  'div',
+                  { key: row.id, className: 'nai-s-artist-wrap' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'nai-s-artist',
+                      title: row.name,
+                      'aria-pressed': activeStyleId === row.id ? 'true' : 'false',
+                      ref: activeStyleId === row.id ? selectedArtistRow : undefined,
+                      disabled: busy === `artist:${row.id}`,
+                      onClick: () => onPickArtist(row.id)
+                    },
+                    row.hasThumb || row.hasImage || row.hasCover
+                      ? h('img', { src: `${API}/artist-image?id=${row.id}&thumb=1${row.coverVersion ? `&v=${encodeURIComponent(row.coverVersion)}` : ''}`, alt: '', loading: 'lazy' })
+                      : swatch(row.name, row.group),
+                    h('span', { className: 'nai-s-artist-name' }, row.name, h('span', { className: 'nai-s-mono', style: { display: 'block', color: 'var(--ink4)' } }, `#${row.id}`))
+                  ),
+                  artistFolders.length > 0
+                    ? h(
+                        'select',
+                        {
+                          className: 'nai-s-in nai-s-artist-folder-sel',
+                          'aria-label': t('folderAssignLabel'),
+                          title: t('folderAssignLabel'),
+                          value: row.folderId ?? '',
+                          onChange: (event) => onAssignArtistFolder([row.id], event.target.value)
+                        },
+                        h('option', { value: '' }, '—'),
+                        artistFolders.map((f) => h('option', { key: f.id, value: f.id }, f.name))
+                      )
+                    : null
                 )
               )
             ),
-      ),
-      // reference libraries
-      h(
-        'div',
-        { className: 'nai-s-stack', hidden: libViewShown !== 'books' },
-        libInfo?.error ? h('div', { className: 'nai-s-flash', 'data-tone': 'bad', style: { margin: 0 } }, h('span', null, libInfo.error)) : null,
-        h(
-          'div',
-          { className: 'nai-s-chips' },
-          h('button', { type: 'button', className: 'nai-s-chip', 'aria-pressed': libFilter === '' ? 'true' : 'false', onClick: () => setLibFilter('') }, t('sideAllLibs')),
-          knownLibs.map((name) =>
-            h(
-              'button',
-              {
-                key: name,
-                type: 'button',
-                className: 'nai-s-chip',
-                'aria-pressed': libFilter === name ? 'true' : 'false',
-                'data-missing': indexedMap.has(name) ? undefined : '1',
-                title: indexedMap.has(name) ? undefined : t('sideNotIndexed'),
-                onClick: () => {
-                  setLibFilter(name)
-                  setLibMode('lookup')
-                }
-              },
-              name,
-              h('span', { className: 'nai-s-chip-n' }, indexedMap.has(name) ? String(indexedMap.get(name)) : '—')
-            )
-          )
-        ),
-        seg(libMode, (mode) => {
-          setLibMode(mode)
-          setLibResult(null)
-        }, [
-          ['lookup', t('sideLookup')],
-          ['resolve', t('sideResolve')]
-        ]),
-        h(
-          'form',
-          {
-            className: 'nai-s-row',
-            onSubmit: (event) => {
-              event.preventDefault()
-              onLibSearch()
-            }
-          },
-          h('input', {
-            className: 'nai-s-in',
-            style: { flex: 1, width: 'auto' },
-            placeholder: libMode === 'resolve' ? t('sideResolvePh') : t('sideLookupPh'),
-            value: libQuery,
-            onChange: (event) => setLibQuery(event.target.value)
-          }),
-          h(
-            'button',
-            { type: 'submit', className: 'nai-s-btn', 'data-kind': 'primary', disabled: busy === 'lib' || libQuery.trim() === '' },
-            busy === 'lib' ? t('sideSearching') : t('sideSearch')
-          )
-        ),
-        h('p', { className: 'nai-s-hint' }, libMode === 'resolve' ? t('sideResolveHint') : t('sideLookupHint')),
-        indexedMap.size === 0 && !libInfo?.error ? h('div', { className: 'nai-s-empty' }, t('sideLibEmpty')) : null,
-        libResult === null
-          ? null
-          : h('div', { className: 'nai-s-sect' }, `${t('sideHits')} ${libResult.total ?? (libResult.hits ?? []).length}`),
-        libResult !== null && libResult.note ? h('p', { className: 'nai-s-hint' }, libResult.note) : null,
-        libResult !== null && (libResult.hits ?? []).length === 0 ? h('div', { className: 'nai-s-empty' }, t('sideNoHits')) : null,
-        (libResult?.hits ?? []).map((hit, index) => {
-          const id = `${hit.library}:${hit.uid}:${index}`
-          const open = libOpen[id] === true
-          const tag = libMode === 'resolve' || hit.library === '同人库8.5' ? rosterTag(hit.content) : ''
-          return h(
-            'article',
-            { key: id, className: 'nai-s-hit' },
-            h(
-              'div',
-              { className: 'nai-s-hit-head' },
-              h('span', { className: 'nai-s-hit-title' }, hit.title || '—'),
-              h('span', { className: 'nai-s-hit-lib nai-s-mono' }, `${hit.library} #${hit.uid ?? '?'}`)
-            ),
-            hit.keys ? h('div', { className: 'nai-s-hit-keys' }, hit.keys) : null,
-            h('pre', { 'data-open': open ? '1' : undefined }, hit.content),
-            h(
-              'div',
-              { className: 'nai-s-hit-acts' },
-              String(hit.content ?? '').length > 240
-                ? btn(open ? t('sideCollapse') : t('sideExpand'), () => setLibOpen((prev) => ({ ...prev, [id]: !open })), { size: 's', kind: 'ghost' })
-                : null,
-              h('span', { className: 'nai-s-sp' }),
-              tag
-                ? btn(t('sideInsertTag'), () => {
-                    appendPrompt(tag)
-                    setNotice(t('sideInserted'))
-                  }, { size: 's' })
-                : null,
-              btn(pickedRefs.some((row) => row.key === refKey(hit)) ? t('sideRefUnpick') : t('sideRefPick'), () => togglePickedRef(hit), {
-                size: 's',
-                pressed: pickedRefs.some((row) => row.key === refKey(hit)) ? 'true' : 'false',
-                title: t('sideRefPickHint')
-              }),
-              btn(t('sideCopy'), () => {
-                copyTextToClipboard(String(hit.content ?? ''))
-                  .then(() => setNotice(t('sideCopied')))
-                  .catch((err) => setError(err.message))
-              }, { size: 's' })
-            )
-          )
-        }),
-        indexCard()
       ),
       // character DNA
       h(
@@ -4843,206 +5305,8 @@ function NaiPanel(props) {
             )
           : null,
 
-        // character editor
-        charEdit !== null
-          ? h(
-              'div',
-              { className: 'nai-s-editor' },
-              h('div', { className: 'nai-s-editor-title' }, charEdit.id ? t('sideCharEdit') : t('sideCharNew'), charEdit.notes ? h('span', { className: 'nai-s-badge' }, t('sideDnaDraft')) : null),
-              charEdit.notes ? h('p', { className: 'nai-s-hint' }, charEdit.notes) : null,
-              charEdit.id
-                ? (() => {
-                    const saved = (charDoc?.characters ?? []).find((row) => row.id === charEdit.id) ?? charEdit
-                    const variants = (saved.variableFeatures ?? []).map((variant, at) => ({ variant, at })).filter(({ variant }) => wbPromptTags(variant.prompt) !== '')
-                    return h(
-                      'div',
-                      { className: 'nai-s-cover' },
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'nai-s-cover-art',
-                          'aria-label': saved.hasCover ? t('sideCharPreview') : t('sideCharRef'),
-                          onClick: saved.hasCover ? () => openCharacterPreview(saved.id) : undefined,
-                          disabled: !saved.hasCover
-                        },
-                        saved.hasCover
-                          ? h('img', { src: `${API}/character-image?id=${encodeURIComponent(saved.id)}&v=${encodeURIComponent(saved.coverVersion ?? '')}`, alt: '' })
-                          : h('span', { className: 'nai-s-swatch', 'data-blank': '1' }, t('sideCharRefNone')),
-                        saved.hasCover
-                          ? [
-                              h('span', { key: 'scrim', className: 'nai-s-cover-scrim' }),
-                              h(
-                                'span',
-                                { key: 'text', className: 'nai-s-cover-text' },
-                                h('span', { className: 'nai-s-cover-title' }, saved.name),
-                                h('span', { className: 'nai-s-cover-sub' }, [wbPromptTags(saved.fixedFeatures).slice(0, 60) || null, saved.coverVersion ? new Date(saved.coverVersion).toLocaleDateString() : null].filter(Boolean).join(' · '))
-                              ),
-                              h('span', { key: 'zoom', className: 'nai-s-cover-zoom' }, '⤢')
-                            ]
-                          : null
-                      ),
-                      h(
-                        'div',
-                        { className: 'nai-s-cover-body' },
-                        h(
-                          'div',
-                          { className: 'nai-s-row' },
-                          variants.length > 0
-                            ? h(
-                                'select',
-                                { className: 'nai-s-in', style: { width: 'auto', maxWidth: '52%', height: 26 }, value: charRefVariant, onChange: (event) => setCharRefVariant(event.target.value) },
-                                h('option', { value: '' }, t('sideCharRefVariantNone')),
-                                variants.map(({ variant, at }) => h('option', { key: at, value: String(at) }, variant.name || `#${at + 1}`))
-                              )
-                            : null,
-                          h(
-                            'label',
-                            { className: 'nai-s-check-inline' },
-                            h('input', { type: 'checkbox', checked: charRefArtist, onChange: (event) => setCharRefArtist(event.target.checked) }),
-                            t('sideCharRefArtist')
-                          )
-                        ),
-                        h(
-                          'div',
-                          { className: 'nai-s-row' },
-                          btn(busy === `charprev:${saved.id}` ? `${t('sideCharRefRunning')} ${elapsed}s` : t('sideCharRefGen'), () => onCharPreview(saved.id, { variant: charRefVariant, useArtist: charRefArtist }), {
-                            kind: 'primary',
-                            size: 's',
-                            disabled: busy !== ''
-                          }),
-                          shots[0] ? btn(t('sideCharRefLatest'), () => charCall('/characters/cover', { id: saved.id, from: shots[0].name }), { kind: 'ghost', size: 's' }) : null,
-                          saved.hasCover ? btn(t('sideCharRefRemove'), () => charCall('/characters/cover/delete', { id: saved.id }), { kind: 'ghost', size: 's' }) : null
-                        ),
-                        h('p', { className: 'nai-s-hint' }, t('sideCharRefHint'))
-                      )
-                    )
-                  })()
-                : null,
-              h(
-                'div',
-                { className: 'nai-s-grid' },
-                h('label', { className: 'nai-s-field' }, h('span', { className: 'nai-s-label' }, t('sideCharName')), h('input', { className: 'nai-s-in', value: charEdit.name, onChange: (event) => setCharEdit({ ...charEdit, name: event.target.value }) })),
-                h(
-                  'label',
-                  { className: 'nai-s-field' },
-                  h('span', { className: 'nai-s-label' }, t('sideCharGroup')),
-                  h('select', { className: 'nai-s-in', value: charEdit.groupId, onChange: (event) => setCharEdit({ ...charEdit, groupId: event.target.value }) }, (charDoc?.groups ?? []).map((group) => h('option', { key: group.id, value: group.id }, group.name)))
-                )
-              ),
-              h(
-                'label',
-                { className: 'nai-s-field' },
-                h('span', { className: 'nai-s-label' }, t('sideCharKeywords')),
-                h('input', { className: 'nai-s-in', placeholder: 'miku, 初音, /hatsune\\s*miku/i', value: charEdit.keywordsText, onChange: (event) => setCharEdit({ ...charEdit, keywordsText: event.target.value }) }),
-                h('span', { className: 'nai-s-hint' }, t('sideCharKeywordsHint'))
-              ),
-              h(
-                'label',
-                { className: 'nai-s-field' },
-                h('span', { className: 'nai-s-label' }, t('sideCharDna')),
-                h('textarea', { className: 'nai-s-in nai-s-mono', rows: 4, spellCheck: false, value: charEdit.fixedFeatures, onChange: (event) => setCharEdit({ ...charEdit, fixedFeatures: event.target.value }) }),
-                h('span', { className: 'nai-s-hint' }, t('sideCharDnaHint'))
-              ),
-              h(
-                'div',
-                { className: 'nai-s-field' },
-                h('span', { className: 'nai-s-label' }, t('sideCharAiEdit')),
-                h('textarea', {
-                  className: 'nai-s-in',
-                  rows: 2,
-                  placeholder: t('sideCharAiPh'),
-                  value: aiEditText,
-                  onChange: (event) => setAiEditText(event.target.value)
-                }),
-                h(
-                  'div',
-                  { className: 'nai-s-row' },
-                  btn(busy === 'aiedit' ? t('sideCharAiRunning') : t('sideCharAiRun'), onAiEditCharacter, {
-                    kind: 'primary',
-                    size: 's',
-                    disabled: busy === 'aiedit' || String(aiEditText).trim() === '' || llmInfo?.available === false
-                  })
-                ),
-                aiEditNote !== ''
-                  ? h('p', { className: 'nai-s-hint' }, aiEditNote)
-                  : h(
-                      'span',
-                      { className: 'nai-s-hint' },
-                      llmInfo?.available === false ? `${t('sideLlmOff')}：${llmInfo.reason ?? ''}` : t('sideCharAiHint')
-                    )
-              ),
-              h('div', { className: 'nai-s-label' }, t('sideCharVariable')),
-              (charEdit.variableFeatures ?? []).map((row, index) =>
-                h(
-                  'div',
-                  { key: index, className: 'nai-s-varrow' },
-                  h('input', {
-                    className: 'nai-s-in',
-                    placeholder: t('sideCharVarName'),
-                    value: row.name,
-                    onChange: (event) => setCharEdit({ ...charEdit, variableFeatures: charEdit.variableFeatures.map((item, at) => (at === index ? { ...item, name: event.target.value } : item)) })
-                  }),
-                  h('textarea', {
-                    className: 'nai-s-in nai-s-mono',
-                    rows: 2,
-                    spellCheck: false,
-                    placeholder: t('sideCharVarPrompt'),
-                    value: row.prompt,
-                    onChange: (event) => setCharEdit({ ...charEdit, variableFeatures: charEdit.variableFeatures.map((item, at) => (at === index ? { ...item, prompt: event.target.value } : item)) })
-                  }),
-                  btn('×', () => setCharEdit({ ...charEdit, variableFeatures: charEdit.variableFeatures.filter((_, at) => at !== index) }), { kind: 'ghost', size: 's', title: t('sideRemove') })
-                )
-              ),
-              h('div', null, btn(`＋ ${t('sideCharVarAdd')}`, () => setCharEdit({ ...charEdit, variableFeatures: [...(charEdit.variableFeatures ?? []), { name: '', prompt: '' }] }), { kind: 'ghost', size: 's' })),
-              h(
-                'label',
-                { className: 'nai-s-field' },
-                h('span', { className: 'nai-s-label' }, t('sideCharNegative')),
-                h('input', { className: 'nai-s-in nai-s-mono', spellCheck: false, value: charEdit.negative ?? '', onChange: (event) => setCharEdit({ ...charEdit, negative: event.target.value }) })
-              ),
-              h(
-                'div',
-                { className: 'nai-s-row' },
-                h(
-                  'label',
-                  { className: 'nai-s-check-inline' },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: charEdit.matchOverrides !== null && charEdit.matchOverrides !== undefined,
-                    onChange: (event) => setCharEdit({ ...charEdit, matchOverrides: event.target.checked ? { caseSensitive: false, matchWholeWords: false } : null })
-                  }),
-                  t('sideCharOwnRules')
-                ),
-                charEdit.matchOverrides
-                  ? [
-                      h(
-                        'label',
-                        { key: 'cs', className: 'nai-s-check-inline' },
-                        h('input', { type: 'checkbox', checked: charEdit.matchOverrides.caseSensitive === true, onChange: (event) => setCharEdit({ ...charEdit, matchOverrides: { ...charEdit.matchOverrides, caseSensitive: event.target.checked } }) }),
-                        t('sideCharCase')
-                      ),
-                      h(
-                        'label',
-                        { key: 'ww', className: 'nai-s-check-inline' },
-                        h('input', { type: 'checkbox', checked: charEdit.matchOverrides.matchWholeWords === true, onChange: (event) => setCharEdit({ ...charEdit, matchOverrides: { ...charEdit.matchOverrides, matchWholeWords: event.target.checked } }) }),
-                        t('sideCharWhole')
-                      )
-                    ]
-                  : null
-              ),
-              h(
-                'div',
-                { className: 'nai-s-row' },
-                btn(t('save'), onSaveCharacter, { kind: 'primary', size: 's', disabled: busy === 'char:/characters/save' }),
-                btn(t('sideCancel'), () => setCharEdit(null), { kind: 'ghost', size: 's' }),
-                h('span', { className: 'nai-s-sp' }),
-                charEdit.id
-                  ? btn(confirmKey === `char:${charEdit.id}` ? t('sideConfirmDelete') : t('keyRemove'), () => confirmThen(`char:${charEdit.id}`, () => charCall('/characters/delete', { id: charEdit.id }, () => setCharEdit(null))), { kind: 'danger', size: 's' })
-                  : null
-              )
-            )
-          : null,
+        // new-character editor at top (existing character editors anchor directly under their card)
+        charEdit !== null && !charEdit.id ? charEditorCard : null,
 
         // character list by group
         (charDoc?.groups ?? []).length === 0 && charDoc !== null && !charDoc.error ? h('div', { className: 'nai-s-empty' }, t('sideCharEmpty')) : null,
@@ -5135,8 +5399,13 @@ function NaiPanel(props) {
                       disabled: busy !== '',
                       title: t('sideCharRefHint')
                     }),
-                    btn(t('sideCharEditShort'), () => editCharacter(row), { kind: 'ghost', size: 's' })
-                  )
+                    btn(charEdit?.id === row.id ? t('sideArtTextClose') : t('sideCharEditShort'), () => editCharacter(row), {
+                      kind: 'ghost',
+                      size: 's',
+                      pressed: charEdit?.id === row.id ? 'true' : 'false'
+                    })
+                  ),
+                  charEdit?.id === row.id ? charEditorCard : null
                 )
               )
             )
@@ -5151,12 +5420,28 @@ function NaiPanel(props) {
     const galleryPane = h(
       'div',
       { className: 'nai-s-pane', hidden: sideNav !== 'gallery' },
+      // Gallery virtual folder bar + controls
       h(
         'div',
         { className: 'nai-s-split nai-s-split-gallery' },
         h(
           'div',
           { className: 'nai-s-split-left' },
+          h(FolderBar, {
+            folders: galleryFolders,
+            active: galleryFolder,
+            onSelect: (fid) => {
+              setGalleryFolder(fid)
+              setGallerySel([])
+              loadGallery(0, false, fid)
+            },
+            onSaveFolder: onSaveGalleryFolder,
+            onDeleteFolder: onDeleteGalleryFolder,
+            confirmKey,
+            confirmThen,
+            busy: busy === 'gallery',
+            t
+          }),
           h(
             'div',
             { className: 'nai-s-row' },
@@ -5172,6 +5457,25 @@ function NaiPanel(props) {
                 'div',
                 { className: 'nai-s-row' },
                 btn(t('sideSelectAll'), () => setGallerySel((galleryList ?? []).map((file) => file.name)), { kind: 'ghost', size: 's' }),
+                galleryFolders.length > 0
+                  ? h(
+                      'select',
+                      {
+                        className: 'nai-s-in',
+                        style: { width: 'auto', height: 26 },
+                        disabled: gallerySel.length === 0 || busy === 'gallery',
+                        value: '__placeholder__',
+                        onChange: (event) => {
+                          const val = event.target.value
+                          if (val === '__placeholder__') return
+                          onAssignGalleryFolder(gallerySel, val)
+                        }
+                      },
+                      h('option', { value: '__placeholder__' }, t('folderMoveTo')),
+                      h('option', { value: '' }, t('folderUnfiled')),
+                      galleryFolders.map((f) => h('option', { key: f.id, value: f.id }, `📁 ${f.name}`))
+                    )
+                  : null,
                 h('span', { className: 'nai-s-sp' }),
                 btn(confirmKey === 'gal:sel' ? t('sideConfirmDelete') : `${t('sideDeleteSelected')} ${gallerySel.length}`, () => confirmThen('gal:sel', () => deleteRenders(gallerySel).catch(() => {})), {
                   kind: 'danger',
@@ -5253,6 +5557,8 @@ function NaiPanel(props) {
           { className: 'nai-s-split-right nai-s-gallery-inspector-col' },
           h(GalleryInspector, {
             file: inspectedFile,
+            folders: galleryFolders,
+            onAssignFolder: (name, fid) => onAssignGalleryFolder([name], fid),
             onOpenViewer: (name) => openViewer(name, galleryList),
             onEdit: (name) => editRender(name),
             onLoadMeta: (meta, current) => {
@@ -5815,7 +6121,7 @@ function NaiPanel(props) {
           busy === 'writer:writerToolCall'
         )
       ),
-      hasBooks ? null : indexCard(),
+      indexCard(),
       panelCard(
         t('sideDirs'),
         `×${form.maxImagesPerCall ?? '—'} · keep ${form.keepImages ?? '—'}`,

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-11-28 · 1.0.2
+
+### Added
+
+- **NovelAI V4.5 / V5 精准参考（Precise Reference）**：`lib/nai.js` 与 `POST /generate` 完整接入 `director_reference_*` 并行协议，支持单次最多 6 张参考图（本地上传 / 角色 DNA 封面 / 图库作品一键选图），支持角色、画风、角色+画风模式，以及 **V5 专属服装参考（Outfit Reference）**、**保持原服装（Prefer same outfit）**与最高 5.0 强度调节；费用胶囊同步提示 `+5 Anlas/张`。
+- **「标签超市」Danbooru 在线搜词与热门分类拉取**：新增 `lib/danbooru.js`、`GET /market/danbooru/search` 与 `POST /market/danbooru/sync`（走插件代理，零外部依赖）；支持按 Danbooru 分类（通用 / 角色 / 作品 / 画师 / 元数据）实时搜词并点选插入提示词，以及一键拉取各分类热门标签合并进本地标签超市（`mergeMarket` 保留原有自导入库）。
+- **画师串「后置正面（`positiveSuffix`）」**：画师串现支持前置正面 + 画面描述 + 后置正面 + 质量词拼装顺序；同步支持编辑栏、新建画师串、临时覆盖与 `nai_artist_save` 工具。
+- **作品（图库）与画师串虚拟文件夹**：新增 `lib/gallery-folders.js` 及 `lib/artist-library.js` 文件夹管理与相关 HTTP 接口（`POST /artists/folders/*`、`POST /gallery/folders/*`），在不移动磁盘 PNG / 不破坏聊天旧图链接与原始画师归档的前提下，支持新建/重命名/删除文件夹、按文件夹筛选以及单选/批量归类。
+
+### Changed
+
+- **精简前台「参考库」页签**：移除与「标签超市」重合的「参考库」前台子页，素材库聚焦「画师串」与「角色 DNA」两页；Agent 后台查词工具（`nai_lookup` / `nai_resolve` / `nai_index`）完整保留，索引状态与重建入口统一收纳至「设置」。
+- **画师串按钮文案优化**：画师串栏「文字」改为更直观的 **`编辑` / `收起`**。
+- **角色编辑就地展开**：编辑已有角色时，编辑窗口直接锚定展开在对应角色卡片正下方并自动滚动可见，不再跳到列表顶部。
+- **离线验证扩展至 107 项**：新增画师后置正面、作品/画师虚拟文件夹、Danbooru 检索合并与 V4.5/V5 精准参考协议回归测试。
+
 ## 2026-11-28 · 1.0.1
 
 ### Added

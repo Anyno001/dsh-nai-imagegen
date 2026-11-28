@@ -2403,6 +2403,192 @@ await check('POST /libraries/import auto-detects and imports artist, character, 
   assert.ok(bTag.written.some((w) => w.library === 'SEX模板9.2'))
 })
 
+await check('artist positiveSuffix and virtual folders (artists & gallery) round-trip cleanly via HTTP routes', async () => {
+  // 1. Artist positiveSuffix
+  const saved = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/user/save',
+    body: JSON.stringify({
+      name: '带后置画风',
+      positivePrompt: 'artist:front_tag',
+      positiveSuffix: 'year 2026, cinematic lighting',
+      negativePrompt: 'blurry'
+    })
+  })
+  assert.equal(saved.status, 200, saved.body)
+  const created = JSON.parse(saved.body)
+  assert.equal(created.entry.positiveSuffix, 'year 2026, cinematic lighting')
+
+  // 2. Artist virtual folder create -> assign -> filter -> delete
+  const afCreate = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/folders/save',
+    body: JSON.stringify({ name: '精选厚涂' })
+  })
+  assert.equal(afCreate.status, 200, afCreate.body)
+  const afId = JSON.parse(afCreate.body).folder.id
+
+  const afAssign = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/folders/assign',
+    body: JSON.stringify({ ids: [created.id], folderId: afId })
+  })
+  assert.equal(afAssign.status, 200, afAssign.body)
+
+  const afList = await call(handler, { url: `/nai-imagegen/api/artists?folder=${encodeURIComponent(afId)}` })
+  assert.equal(afList.status, 200)
+  const afBody = JSON.parse(afList.body)
+  assert.equal(afBody.artists.length, 1)
+  assert.equal(afBody.artists[0].id, created.id)
+  assert.equal(afBody.artists[0].folderId, afId)
+
+  const afDel = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/folders/delete',
+    body: JSON.stringify({ id: afId })
+  })
+  assert.equal(afDel.status, 200)
+
+  // 3. Gallery virtual folders create -> assign -> filter -> delete
+  const gfCreate = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/gallery/folders/save',
+    body: JSON.stringify({ name: '壁纸精选' })
+  })
+  assert.equal(gfCreate.status, 200, gfCreate.body)
+  const gfId = JSON.parse(gfCreate.body).folder.id
+
+  const gfAssign = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/gallery/folders/assign',
+    body: JSON.stringify({ names: ['sample-1.png'], folderId: gfId })
+  })
+  assert.equal(gfAssign.status, 200, gfAssign.body)
+
+  const gfDel = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/gallery/folders/delete',
+    body: JSON.stringify({ id: gfId })
+  })
+  assert.equal(gfDel.status, 200)
+})
+
+await check('Danbooru tag search and mergeMarket preserve existing user catalog while adding Danbooru categories', async () => {
+  const { createServer } = await import('node:http')
+  const { formatDanbooruTag, searchDanbooruTags, fetchDanbooruCatalog } = await import('../lib/danbooru.js')
+  const { importMarket, mergeMarket, loadMarket } = await import('../lib/market.js')
+
+  assert.equal(formatDanbooruTag('white_shirt', 0), 'white shirt')
+  assert.equal(formatDanbooruTag('torino_aqua', 1), 'artist:torino aqua')
+  assert.equal(formatDanbooruTag('^_^', 0), '^_^')
+
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    if (u.pathname === '/tags.json') {
+      const cat = Number(u.searchParams.get('search[category]') ?? 0)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify([
+          { id: 100 + cat, name: cat === 1 ? 'mika_pikazo' : 'long_hair', category: cat, post_count: 52000 }
+        ])
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+  try {
+    const found = await searchDanbooruTags({ query: 'hair', category: 0, baseUrl })
+    assert.equal(found.tags.length, 1)
+    assert.equal(found.tags[0].tag, 'long hair')
+
+    await importMarket({
+      schemaVersion: 1,
+      kind: 'tag',
+      libraries: [{ id: 'my-lib', name: '我的自建库' }],
+      entries: [{ id: 'my-1', libraryId: 'my-lib', key: '服装·白衬衫', value: 'white shirt' }]
+    })
+    const dbCatalog = await fetchDanbooruCatalog({ categories: [0, 1], perCategory: 10, baseUrl })
+    const merged = await mergeMarket(dbCatalog)
+    assert.equal(merged.ok, true)
+    const after = await loadMarket()
+    assert.ok(after.catalog.libraries.some((l) => l.id === 'my-lib'), 'existing user library must survive Danbooru merge')
+    assert.ok(after.catalog.libraries.some((l) => l.id === 'danbooru-general'))
+    assert.ok(after.catalog.entries.some((e) => e.value === 'artist:mika pikazo'))
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+await check('buildPayload encodes NovelAI V4.5 and V5 Precise Reference (character, style, V5 outfit & preferSameOutfit)', () => {
+  const b64 = Buffer.from('fake-png-bytes').toString('base64')
+  const v5Body = buildPayload({
+    prompt: '1girl, standing',
+    model: 'nai-diffusion-5-full',
+    width: 832,
+    height: 1216,
+    steps: 28,
+    scale: 5,
+    sampler: 'k_euler_ancestral',
+    preciseRefs: [
+      { base64: `data:image/png;base64,${b64}`, type: 'character', strength: 2.5, fidelity: 0.8, preferSameOutfit: true },
+      { base64: b64, type: 'outfit', strength: 1.2, fidelity: 1.0 }
+    ]
+  })
+  assert.deepEqual(v5Body.parameters.director_reference_images, [b64, b64])
+  assert.deepEqual(v5Body.parameters.director_reference_strength_values, [2.5, 1.2])
+  assert.deepEqual(v5Body.parameters.director_reference_secondary_strength_values, [0.2, 0])
+  assert.deepEqual(v5Body.parameters.director_reference_information_extracted, [1, 1])
+  assert.equal(v5Body.parameters.director_reference_descriptions[0].caption.base_caption, 'character&outfit')
+  assert.equal(v5Body.parameters.director_reference_descriptions[1].caption.base_caption, 'outfit')
+
+  // V4.5 clamps strength to 1.0 and rejects outfit reference.
+  const v45Body = buildPayload({
+    prompt: '1girl',
+    model: 'nai-diffusion-4-5-full',
+    width: 832,
+    height: 1216,
+    steps: 28,
+    scale: 5,
+    sampler: 'k_euler_ancestral',
+    preciseRefs: [{ base64: b64, type: 'character&style', strength: 3, fidelity: 0.6 }]
+  })
+  assert.deepEqual(v45Body.parameters.director_reference_strength_values, [1])
+  assert.deepEqual(v45Body.parameters.director_reference_secondary_strength_values, [0.4])
+  assert.equal(v45Body.parameters.director_reference_descriptions[0].caption.base_caption, 'character&style')
+
+  assert.throws(
+    () =>
+      buildPayload({
+        prompt: '1girl',
+        model: 'nai-diffusion-4-5-full',
+        width: 832,
+        height: 1216,
+        steps: 28,
+        scale: 5,
+        sampler: 'k_euler_ancestral',
+        preciseRefs: [{ base64: b64, type: 'outfit', strength: 1, fidelity: 1 }]
+      }),
+    /V5/
+  )
+  assert.throws(
+    () =>
+      buildPayload({
+        prompt: '1girl',
+        model: 'nai-diffusion-3',
+        width: 832,
+        height: 1216,
+        steps: 28,
+        scale: 5,
+        sampler: 'k_euler_ancestral',
+        preciseRefs: [{ base64: b64, type: 'character', strength: 1, fidelity: 1 }]
+      }),
+    /V4\.5|V5/
+  )
+})
+
 // --------------------------------------------------------------------- report --
 if (failures.length > 0) {
   console.error(`\n${passed} passed, ${failures.length} failed`)

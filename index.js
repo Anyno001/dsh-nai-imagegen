@@ -75,10 +75,30 @@ import {
   substituteKeywords,
   withCoverFlags
 } from './lib/characters.js'
-import { importMarket, loadMarket } from './lib/market.js'
+import { importMarket, loadMarket, mergeMarket } from './lib/market.js'
+import { DANBOORU_CATEGORIES, fetchDanbooruCatalog, searchDanbooruTags } from './lib/danbooru.js'
+import {
+  assignGalleryFolder,
+  deleteGalleryFolder,
+  loadGalleryFolders,
+  pruneDeletedGalleryFiles,
+  saveGalleryFolder,
+  summarizeGalleryFolders
+} from './lib/gallery-folders.js'
 import { MODEL_OPTIONS, inpaintingModelFor, modelFamily } from './lib/models.js'
 import { LOG_DIR, clearLog, flushLog, logDays, logEvent, logFileOf, readLog } from './lib/log.js'
-import { USER_ARTISTS_FILE, artistById, coverFileOf, deleteUserArtist, loadArtists, saveUserArtist, setArtistCover } from './lib/artist-library.js'
+import {
+  USER_ARTISTS_FILE,
+  artistById,
+  assignArtistFolder,
+  coverFileOf,
+  deleteArtistFolder,
+  deleteUserArtist,
+  loadArtists,
+  saveArtistFolder,
+  saveUserArtist,
+  setArtistCover
+} from './lib/artist-library.js'
 import { randomUUID } from 'node:crypto'
 
 /** Directory/state name; also this plugin's profile entry id. */
@@ -789,6 +809,37 @@ function workbenchOptions(body) {
   // because the panel shape is not part of any public contract.
   const vibes = vibeRowsFromBody(body.vibes)
   if (vibes.length > 0) out.vibes = vibes
+  const preciseRefs = preciseRefRowsFromBody(body.preciseRefs)
+  if (preciseRefs.length > 0) out.preciseRefs = preciseRefs
+  return out
+}
+
+/** Normalise the panel's Precise Reference payload (up to 6 reference cards). */
+function preciseRefRowsFromBody(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const row of raw) {
+    if (!row || typeof row !== 'object') continue
+    const dataUrl = typeof row.dataUrl === 'string' ? row.dataUrl.trim() : ''
+    const base64 = typeof row.base64 === 'string' ? row.base64.trim() : ''
+    const characterId = typeof row.characterId === 'string' ? row.characterId.trim() : ''
+    const galleryName = typeof row.galleryName === 'string' ? row.galleryName.trim() : ''
+    const sourceName = typeof row.sourceName === 'string' ? row.sourceName.trim() : ''
+    if (!dataUrl && !base64 && !characterId && !galleryName && !sourceName) continue
+    out.push({
+      ...(dataUrl ? { dataUrl } : {}),
+      ...(base64 ? { base64 } : {}),
+      ...(characterId ? { characterId } : {}),
+      ...(galleryName ? { galleryName } : {}),
+      ...(sourceName ? { sourceName } : {}),
+      label: typeof row.label === 'string' ? row.label.trim().slice(0, 80) : '',
+      type: typeof row.type === 'string' ? row.type.trim() : 'character',
+      strength: parseOptionalNumber(row.strength) ?? 1,
+      fidelity: parseOptionalNumber(row.fidelity) ?? 1,
+      preferSameOutfit: row.preferSameOutfit === true
+    })
+    if (out.length >= 6) break
+  }
   return out
 }
 
@@ -1246,10 +1297,54 @@ function artistForCall(stored, override) {
   if (override === undefined) return stored
   if (override === null || typeof override !== 'object' || Array.isArray(override)) return null
   const positivePrompt = String(override.positivePrompt ?? '').trim()
+  const positiveSuffix = String(override.positiveSuffix ?? '').trim()
   const negativePrompt = String(override.negativePrompt ?? '').trim()
-  if (positivePrompt === '' && negativePrompt === '') return null
+  if (positivePrompt === '' && positiveSuffix === '' && negativePrompt === '') return null
   const name = String(override.name ?? '').trim() || stored?.name || '工作台临时画师串'
-  return { ...(stored ?? {}), name, positivePrompt, negativePrompt }
+  return { ...(stored ?? {}), name, positivePrompt, positiveSuffix, negativePrompt }
+}
+
+/** Resolve Precise Reference entries into bare base64 payloads for V4.5/V5. */
+async function resolvePreciseRefs(options, config, outputDir, sourceDir) {
+  const rows = Array.isArray(options.preciseRefs) ? options.preciseRefs : []
+  if (rows.length === 0) return []
+  const family = modelFamily(options.model)
+  if (family !== 'v4.5' && family !== 'v5') {
+    throw Object.assign(new Error('精准参考（角色/画风/服装参考）只支持 V4.5 和 V5 模型'), { status: 400 })
+  }
+  const resolved = []
+  for (const row of rows) {
+    let base64 = ''
+    if (typeof row.base64 === 'string' && row.base64.trim() !== '') {
+      base64 = row.base64.trim().replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '')
+    } else if (typeof row.dataUrl === 'string' && row.dataUrl.trim() !== '') {
+      base64 = row.dataUrl.trim().replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '')
+    } else if (row.characterId) {
+      let bytes
+      try {
+        bytes = await readFile(characterCoverFile(row.characterId))
+      } catch {
+        throw Object.assign(new Error(`精准参考：角色「${row.label || row.characterId}」没有参考图封面`), { status: 400 })
+      }
+      base64 = bytes.toString('base64')
+    } else if (row.galleryName) {
+      const read = await readSandboxedFile(outputDir, row.galleryName, { extensions: SOURCE_EXTENSIONS })
+      base64 = read.bytes.toString('base64')
+    } else if (row.sourceName) {
+      const read = await readBaseImage(sourceDir, row.sourceName)
+      base64 = read.bytes.toString('base64')
+    }
+    if (!base64) continue
+    resolved.push({
+      base64,
+      label: row.label || row.galleryName || row.sourceName || row.characterId || 'upload',
+      type: row.type || 'character',
+      strength: row.strength,
+      fidelity: row.fidelity,
+      preferSameOutfit: row.preferSameOutfit === true
+    })
+  }
+  return resolved
 }
 
 /** Framing for a character reference picture: one figure, whole, on plain ground. */
@@ -1507,6 +1602,7 @@ async function renderNow(options) {
   // once, so the encode uses the model this render will actually use. Free, and
   // only reached when the caller asked for it.
   const vibeRefs = await resolveVibes({ ...options, model }, config, sourceDir)
+  const preciseRefItems = await resolvePreciseRefs({ ...options, model }, config, outputDir, sourceDir)
   // 解析得比用到它的地方早：UC 预设正文要按模型族选取，而负向在下面几十行就要组装完。
   const ucPreset = optionalNumber(options.ucPreset, config.ucPreset)
   const sampler = options.sampler || settings.sampler
@@ -1530,7 +1626,9 @@ async function renderNow(options) {
   // no artist at all, and an absent field keeps the stored one.
   const artist = artistForCall(storedArtist, options.artistOverride)
   const styleName = artist?.name ?? null
-  const styledPrompt = artist === null || artist.positivePrompt.trim() === '' ? prompt : `${artist.positivePrompt}, ${prompt}`
+  const artistPrefix = artist === null ? '' : String(artist.positivePrompt ?? '').trim()
+  const artistSuffix = artist === null ? '' : String(artist.positiveSuffix ?? '').trim()
+  const styledPrompt = [artistPrefix, prompt, artistSuffix].filter((text) => String(text ?? '').trim() !== '').join(', ')
   if (artist !== null && artist.negativePrompt !== '') {
     negativePrompt = negativePrompt === '' ? artist.negativePrompt : `${artist.negativePrompt}, ${negativePrompt}`
   }
@@ -1629,6 +1727,7 @@ async function renderNow(options) {
     // 氛围转移 tensors ride with the job so every variant and every retry
     // re-sends the same encoded style rather than re-encoding per attempt.
     ...(vibeRefs.length === 0 ? {} : { vibes: vibeRefs }),
+    ...(preciseRefItems.length === 0 ? {} : { preciseRefs: preciseRefItems }),
     // A block's characters travel as their own captions with their own grid
     // positions — the only way `CharN UC` can apply to one character rather than
     // to the whole picture. Plain prompts send an empty list and keep the
@@ -1640,7 +1739,7 @@ async function renderNow(options) {
     sceneCaption:
       page === null
         ? null
-        : [headerText, transparentText, recipePositive, artist === null ? '' : artist.positivePrompt, page.sceneCaption, qualityText]
+        : [headerText, transparentText, recipePositive, artistPrefix, page.sceneCaption, artistSuffix, qualityText]
             .filter((text) => String(text).trim() !== '')
             .join(', '),
     sceneNegative:
@@ -1750,6 +1849,7 @@ async function renderNow(options) {
     image: _base64,
     mask: _mask,
     vibes: _vibes,
+    preciseRefs: _preciseRefs,
     onProgress: _onProgress,
     totalTimeoutMs: _totalTimeoutMs,
     useNewSharedTrial: _useNewSharedTrial,
@@ -1767,6 +1867,17 @@ async function renderNow(options) {
             file: row.file ?? null,
             informationExtracted: Number.isFinite(Number(row.info)) ? Number(row.info) : 0.7,
             strength: Number.isFinite(Number(row.strength)) ? Number(row.strength) : 0.6
+          }))
+        }),
+    ...(preciseRefItems.length === 0
+      ? {}
+      : {
+          preciseRefs: preciseRefItems.map((row) => ({
+            label: row.label ?? '',
+            type: row.type ?? 'character',
+            strength: Number.isFinite(Number(row.strength)) ? Number(row.strength) : 1,
+            fidelity: Number.isFinite(Number(row.fidelity)) ? Number(row.fidelity) : 1,
+            preferSameOutfit: row.preferSameOutfit === true
           }))
         }),
     // Enough to load the render back into the workbench: the text as written,
@@ -3380,7 +3491,11 @@ export function apply(ctx) {
         positive_prompt: {
           type: 'string',
           required: true,
-          description: '正向提示词（画师 tag、风格词等）。多段用换行或逗号分隔，原样保存。'
+          description: '前置正向提示词（画师 tag、风格词等，拼在画面描述之前）。多段用换行或逗号分隔，原样保存。'
+        },
+        positive_suffix: {
+          type: 'string',
+          description: '后置正向提示词（拼在画面描述之后、质量词之前），可省略。'
         },
         negative_prompt: { type: 'string', description: '负向提示词，可省略。' },
         id: {
@@ -3397,6 +3512,7 @@ export function apply(ctx) {
         if (name === '') return '没有名称，画师串没有保存。请给一个名称，例如「厚涂电影感 · 自调」。'
         const positivePrompt = String(args.positive_prompt ?? '').trim()
         if (positivePrompt === '') return '正向提示词是空的，画师串没有保存。至少给一段正向提示词。'
+        const positiveSuffix = String(args.positive_suffix ?? '').trim()
         const negativePrompt = String(args.negative_prompt ?? '').trim()
         const hasId = args.id !== undefined && args.id !== null
         let result
@@ -3405,6 +3521,7 @@ export function apply(ctx) {
             ...(hasId ? { id: Number(args.id) } : {}),
             name,
             positivePrompt,
+            positiveSuffix,
             negativePrompt
           })
         } catch (error) {
@@ -4126,6 +4243,30 @@ export function apply(ctx) {
         return res.end(text)
       }
 
+      if (method === 'GET' && route === '/market/danbooru/search') {
+        const config = await load()
+        const result = await searchDanbooruTags({
+          query: url.searchParams.get('q') ?? '',
+          category: url.searchParams.get('category') ?? '',
+          limit: Number(url.searchParams.get('limit')) || 40,
+          page: Number(url.searchParams.get('page')) || 1,
+          proxy: proxyFor(config)
+        })
+        return sendJson(res, 200, { ok: true, categories: DANBOORU_CATEGORIES, ...result })
+      }
+
+      if (method === 'POST' && route === '/market/danbooru/sync') {
+        const body = await readJsonBody(req)
+        const config = await load()
+        const catalog = await fetchDanbooruCatalog({
+          categories: Array.isArray(body.categories) ? body.categories : undefined,
+          perCategory: Number(body.perCategory) || 60,
+          proxy: proxyFor(config)
+        })
+        const result = body.replace === true ? await importMarket(catalog) : await mergeMarket(catalog)
+        return sendJson(res, 200, { ok: true, ...result })
+      }
+
       // A character's DNA read off a reference picture: a draft, not saved.
       if (method === 'POST' && route === '/characters/from-image') {
         const body = await readJsonBody(req, MAX_IMAGE_BODY_BYTES)
@@ -4267,14 +4408,31 @@ export function apply(ctx) {
         const index = await loadArtists(config)
         const query = url.searchParams.get('q') ?? ''
         const group = url.searchParams.get('group') ?? ''
+        const folder = url.searchParams.get('folder') ?? ''
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 60))
         return sendJson(res, 200, {
           index: config.artistIndex,
           source: config.artistSource || index.sourceFile || '',
           count: index.entries.length,
           groups: index.groups,
-          artists: searchArtists(index, query, limit, group)
+          folders: index.folders,
+          artists: searchArtists(index, query, limit, group, folder)
         })
+      }
+
+      if (method === 'POST' && route === '/artists/folders/save') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, await saveArtistFolder(await load(), body))
+      }
+
+      if (method === 'POST' && route === '/artists/folders/delete') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, await deleteArtistFolder(await load(), body.id))
+      }
+
+      if (method === 'POST' && route === '/artists/folders/assign') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, await assignArtistFolder(await load(), { ids: body.ids ?? body.id, folderId: body.folderId }))
       }
 
       if (method === 'GET' && route === '/artist') {
@@ -4387,15 +4545,45 @@ export function apply(ctx) {
         const outputDir = await outputDirOf(config)
         const limit = Number(url.searchParams.get('limit')) || 120
         const offset = Math.max(0, Math.floor(parseOptionalNumber(url.searchParams.get('offset')) ?? 0))
-        const page = await listImages(outputDir, { limit, offset, extensions: ['.png'] })
+        const folderFilter = url.searchParams.get('folder') ?? ''
+        const folderDoc = await loadGalleryFolders()
+        const all = await listImages(outputDir, { limit: Number.MAX_SAFE_INTEGER, extensions: ['.png'], all: true })
+        const folders = summarizeGalleryFolders(folderDoc, all.files.map((row) => row.name))
+        const filtered = folderFilter === ''
+          ? all.files
+          : folderFilter === '__unfiled__'
+            ? all.files.filter((row) => !folderDoc.items[row.name])
+            : all.files.filter((row) => folderDoc.items[row.name] === folderFilter)
+        const slice = filtered.slice(offset, offset + limit)
+        const withMeta = (await withRenderMeta(outputDir, slice)).map((row) => ({
+          ...row,
+          folderId: folderDoc.items[row.name] ?? ''
+        }))
         return sendJson(res, 200, {
           outputDir,
-          // width / height / seed come from each batch's sidecar when there is one.
-          files: await withRenderMeta(outputDir, page.files),
-          total: page.total,
+          files: withMeta,
+          folders,
+          total: filtered.length,
+          allTotal: all.total,
           offset,
-          hasMore: offset + page.files.length < page.total
+          hasMore: offset + slice.length < filtered.length
         })
+      }
+
+      if (method === 'POST' && route === '/gallery/folders/save') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, await saveGalleryFolder(body))
+      }
+
+      if (method === 'POST' && route === '/gallery/folders/delete') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, await deleteGalleryFolder(body.id))
+      }
+
+      if (method === 'POST' && route === '/gallery/folders/assign') {
+        const body = await readJsonBody(req)
+        const names = Array.isArray(body.names) ? body.names : body.name ? [body.name] : []
+        return sendJson(res, 200, await assignGalleryFolder({ names, folderId: body.folderId }))
       }
 
       if (method === 'GET' && route === '/gallery/stats') {
@@ -4424,6 +4612,7 @@ export function apply(ctx) {
           if (!/\.png$/i.test(name)) return sendJson(res, 400, { error: `只能删除图库里的 PNG：${name}` })
         }
         const result = await deleteRenders(outputDir, names)
+        await pruneDeletedGalleryFiles(result.deleted)
         return sendJson(res, 200, { ok: true, deleted: result.deleted.length, missing: result.missing })
       }
 
@@ -4437,6 +4626,7 @@ export function apply(ctx) {
         const all = await listImages(outputDir, { limit: Number.MAX_SAFE_INTEGER, extensions: ['.png'], all: true })
         const own = all.files.filter((row) => RENDER_NAME.test(row.name))
         const result = await deleteRenders(outputDir, own.slice(keep).map((row) => row.name))
+        await pruneDeletedGalleryFiles(result.deleted)
         return sendJson(res, 200, { ok: true, deleted: result.deleted.length })
       }
 
@@ -4640,7 +4830,7 @@ export function apply(ctx) {
       }
 
       if (method === 'POST' && route === '/generate') {
-        const body = await readJsonBody(req)
+        const body = await readJsonBody(req, MAX_INPAINT_BODY_BYTES)
         // img2img fields are forwarded only when present: an empty string must
         // read as "no base image", not as a path the Host will fail to open.
         const sourceImage =
