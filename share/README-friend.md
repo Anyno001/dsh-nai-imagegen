@@ -9,7 +9,7 @@
 
 ```
 plugin/dsh-nai-imagegen/   插件本体（含 DSH Go 原生工具卡/面板适配）
-README-分享版.md           本文件
+README-friend.md           本文件
 ```
 
 ## 安装
@@ -45,7 +45,7 @@ dsh plugin --profile web add /root/.dsh/dsh-go/plugins/dsh-nai-imagegen
 
 打开 DSH 右侧栏的 NovelAI 页签 → 设置：
 
-1. **接口地址**：填你的 NovelAI 地址。直连官方填 `https://image.novelai.net`；国内一般填你的中转站地址（例如 `https://nai.nailong.win`）。
+1. **接口地址**：填你的 NovelAI 地址。直连官方填 `https://image.novelai.net`；国内一般填你的中转站地址（例如 `https://your-relay.example.com`）。
 2. **API Key**：填 NovelAI 的 Persistent Token（`pst-` 开头，在 NovelAI 账号设置里生成）。多个 key 可以加到 Key 池，每个 key 多一个并发出图位。
 3. 点保存。然后点「刷新余额」或让 agent 跑 `nai_probe`，返回 200 就说明通了。
 

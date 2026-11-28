@@ -77,13 +77,13 @@ try {
   manifest = JSON.parse(await readFile(MANIFEST, 'utf8'))
 } catch (error) {
   console.error(`读不到 profile 清单：${MANIFEST}\n${error.message}`)
-  process.exitCode = 1
-  throw error
+  process.exit(1)
 }
 
 const dependencies = manifest.dependencies ?? {}
 const bundles = manifest.dsh?.profile?.bundles ?? []
 const spec = `link:${packageRoot.replace(/\\/g, '/')}`
+let changed = false
 
 if (uninstall) {
   console.log('将要撤销：')
@@ -94,17 +94,21 @@ if (uninstall) {
   if (dependencies[PACKAGE_NAME] !== undefined) plan(`移除依赖 ${PACKAGE_NAME}（当前 ${dependencies[PACKAGE_NAME]}）`)
   if (bundles.includes(PACKAGE_NAME)) plan(`从 dsh.profile.bundles 移除 ${PACKAGE_NAME}`)
 
-  const nextDeps = { ...dependencies }
-  delete nextDeps[PACKAGE_NAME]
-  const next = {
-    ...manifest,
-    dependencies: nextDeps,
-    dsh: {
-      ...manifest.dsh,
-      profile: { ...manifest.dsh?.profile, bundles: bundles.filter((name) => name !== PACKAGE_NAME) }
-    }
+  const next = { ...manifest }
+  if (manifest.dependencies && Object.prototype.hasOwnProperty.call(manifest.dependencies, PACKAGE_NAME)) {
+    const nextDeps = { ...manifest.dependencies }
+    delete nextDeps[PACKAGE_NAME]
+    next.dependencies = nextDeps
+    changed = true
   }
-  await writeWithBackup(MANIFEST, `${JSON.stringify(next, null, 2)}\n`)
+  if (Array.isArray(manifest.dsh?.profile?.bundles) && manifest.dsh.profile.bundles.includes(PACKAGE_NAME)) {
+    next.dsh = {
+      ...manifest.dsh,
+      profile: { ...manifest.dsh.profile, bundles: manifest.dsh.profile.bundles.filter((name) => name !== PACKAGE_NAME) }
+    }
+    changed = true
+  }
+  if (changed) await writeWithBackup(MANIFEST, `${JSON.stringify(next, null, 2)}\n`)
 } else {
   console.log('将要执行：')
   if (dependencies[PACKAGE_NAME] === spec) plan(`依赖已是 ${spec}（不变）`)
@@ -114,19 +118,33 @@ if (uninstall) {
   if (bundles.includes(PACKAGE_NAME)) plan('已列在 dsh.profile.bundles（不变）')
   else plan(`追加到 dsh.profile.bundles 末尾（当前共 ${bundles.length} 项）`)
 
-  const next = {
-    ...manifest,
-    dependencies: { ...dependencies, [PACKAGE_NAME]: spec },
-    dsh: {
-      ...manifest.dsh,
-      profile: { ...manifest.dsh?.profile, bundles: [...bundles.filter((name) => name !== PACKAGE_NAME), PACKAGE_NAME] }
+  changed = dependencies[PACKAGE_NAME] !== spec || !bundles.includes(PACKAGE_NAME)
+  if (changed) {
+    const next = {
+      ...manifest,
+      dependencies: { ...dependencies, [PACKAGE_NAME]: spec },
+      dsh: {
+        ...manifest.dsh,
+        profile: {
+          ...manifest.dsh?.profile,
+          bundles: bundles.includes(PACKAGE_NAME) ? bundles : [...bundles, PACKAGE_NAME]
+        }
+      }
     }
+    await writeWithBackup(MANIFEST, `${JSON.stringify(next, null, 2)}\n`)
   }
-  await writeWithBackup(MANIFEST, `${JSON.stringify(next, null, 2)}\n`)
 }
 
-console.log(`\n${apply ? '清单已写入。' : '只是预演，没有改动任何文件。'}`)
-console.log('\n下一步（由你执行 —— 这一步会在 profile 里建立本地链接）：')
+if (!changed) {
+  console.log('\n清单已是目标状态，无需写入。')
+} else {
+  console.log(`\n${apply ? '清单已写入。' : '只是预演，没有改动任何文件。'}`)
+}
+console.log(`\n下一步（由你执行 —— 这一步会在 profile 里${uninstall ? '清理' : '建立'}本地链接）：`)
 console.log(`  cd "${PROFILE_DIR}"`)
 console.log('  pnpm install')
-console.log('\n然后重启 DSH 进程，侧栏底部会多出一个 NovelAI 出图的图标。')
+if (uninstall) {
+  console.log('\n然后重启 DSH 进程即可完成卸载。')
+} else {
+  console.log('\n然后重启 DSH 进程，侧栏底部会多出一个 NovelAI 出图的图标。')
+}

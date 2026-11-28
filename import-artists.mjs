@@ -37,14 +37,36 @@ const args = process.argv.slice(2)
 let out = null
 const files = []
 for (let i = 0; i < args.length; i += 1) {
-  if (args[i] === '--out') out = args[(i += 1)]
+  const arg = args[i]
+  if (arg === '-h' || arg === '--help') {
+    console.log('usage: node import-artists.mjs <archive.json> [more.json …] [--out index.json]')
+    process.exit(0)
+  } else if (arg === '--out') {
+    const next = args[i + 1]
+    if (!next || next.startsWith('-')) {
+      console.error('--out requires a file path')
+      process.exit(2)
+    }
+    out = next
+    i += 1
+  } else if (arg.startsWith('--out=')) {
+    const value = arg.slice('--out='.length)
+    if (!value) {
+      console.error('--out requires a file path')
+      process.exit(2)
+    }
+    out = value
   // Older docs pass --apply; writing is the only mode, so it is accepted and ignored.
-  else if (args[i] === '--apply') continue
-  else files.push(args[i])
+  } else if (arg === '--apply') continue
+  else if (arg.startsWith('-')) {
+    console.error(`unknown option: ${arg}`)
+    process.exit(2)
+  } else files.push(arg)
 }
-// The older two-argument form named the index second; it does not exist yet as
-// an archive, which is how it is told apart from a second archive.
-if (out === null && files.length === 2 && !existsSync(files[1])) out = files.pop()
+// Keep backwards compatibility only when the 2nd positional arg clearly names an index output.
+if (out === null && files.length === 2 && !existsSync(files[1]) && /(?:^|[\\/])index\.json$/i.test(files[1])) {
+  out = files.pop()
+}
 if (files.length === 0) {
   console.error('usage: node import-artists.mjs <archive.json> [more.json …] [--out index.json]')
   process.exit(2)

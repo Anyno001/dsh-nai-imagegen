@@ -20,10 +20,22 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = 'dsh-nai-imagegen-friend'
-SKIP_DIRS = {'.git', '.github', 'node_modules', '_in', 'logs', 'dist', '__pycache__'}
+SKIP_DIRS = {
+    '.git', '.github', 'node_modules', '_in', '_out', 'logs', 'dist',
+    '__pycache__', '.analysis-archive', '.npm-store', '.npm-cache', '.cache', 'share'
+}
 # Generated previews and save-ready copies are the user's art, not code.
 SKIP_PREFIXES = ('assets/thumbs/', 'assets/full/')
-SKIP_FILES = {'.gitignore', '.gitattributes'}
+SKIP_FILES = {'.gitignore', '.gitattributes', 'config.json', 'config.local.json', '.env', '.DS_Store', 'Thumbs.db'}
+SKIP_SUFFIXES = ('.orig', '.bak', '.log', '.tmp', '.local')
+
+
+def should_skip_file(name):
+    if name in SKIP_FILES:
+        return True
+    if name.endswith(SKIP_SUFFIXES) or '.bak-' in name or '.corrupt.' in name:
+        return True
+    return False
 
 
 def main():
@@ -43,7 +55,7 @@ def main():
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             rel_dir = os.path.relpath(dirpath, ROOT)
             for name in sorted(filenames):
-                if name in SKIP_FILES or name.endswith('.orig'):
+                if should_skip_file(name):
                     continue
                 rel = os.path.normpath(os.path.join(rel_dir, name)) if rel_dir != '.' else name
                 rel_path = rel.replace(os.sep, '/')

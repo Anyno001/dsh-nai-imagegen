@@ -11,8 +11,10 @@ Usage: python scripts/clean-test-log.py
 import io
 import os
 import shutil
+import time
 
-LOG_DIR = os.path.join(os.path.expanduser('~'), '.dsh', 'nai-imagegen', 'logs')
+DSH_HOME = os.environ.get('DSH_HOME') or os.path.join(os.path.expanduser('~'), '.dsh')
+LOG_DIR = os.path.join(DSH_HOME, 'nai-imagegen', 'logs')
 
 # The summaries the offline suite produces, verbatim.
 TEST_SUMMARIES = [
@@ -41,15 +43,19 @@ def main():
         path = os.path.join(LOG_DIR, name)
         with io.open(path, encoding='utf-8', errors='replace') as handle:
             lines = handle.readlines()
-        kept = [line for line in lines if line.strip() and not is_test_entry(line)]
-        removed = len(lines) - len(kept)
+        matched = [line for line in lines if is_test_entry(line)]
+        removed = len(matched)
         if removed == 0:
             continue
-        shutil.copyfile(path, path + '.bak')
+        kept = [line for line in lines if not is_test_entry(line)]
+        backup = path + '.bak'
+        if os.path.exists(backup):
+            backup = f'{path}.bak.{int(time.time())}'
+        shutil.copyfile(path, backup)
         with io.open(path, 'w', encoding='utf-8', newline='') as handle:
             handle.writelines(kept)
         total_removed += removed
-        print(f'{name}: removed {removed}, kept {len(kept)} (backup: {name}.bak)')
+        print(f'{name}: removed {removed}, kept {len(kept)} (backup: {os.path.basename(backup)})')
     print(f'total removed: {total_removed}')
 
 

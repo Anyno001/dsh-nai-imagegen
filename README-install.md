@@ -9,7 +9,7 @@ DSH 原生插件（Cordis bundle）：**侧栏面板管凭据与默认参数，A
 | 位置 | 贡献 |
 |---|---|
 | 侧栏 | 一个「NovelAI 出图」图标；点开是一个配置页：凭据、默认尺寸/模型/步数、目录、试出一张、图生图（选底图 + strength/noise + 宽高）、以及已出图的缩略图墙 |
-| Agent 工具 | `nai_generate` / `nai_img2img` / `nai_probe` / `nai_estimate` / `nai_lookup` / `nai_resolve` / `nai_index` / `nai_status` / `nai_config` |
+| Agent 工具 | 共 18 个 `nai_*` 工具：`nai_generate` / `nai_img2img` / `nai_inpaint` / `nai_director` / `nai_estimate` / `nai_lookup` / `nai_resolve` / `nai_index` / `nai_status` / `nai_probe` / `nai_keys` / `nai_artists` / `nai_artist_save` / `nai_read_image` / `nai_character_edit` / `nai_write_prompt` / `nai_doctor` / `nai_config` |
 | 对话正文 | `nai_generate` 返回绝对路径，Agent 用 `![](路径)` 在内联显示图片 |
 | **代码块按钮** | 正文里**每一个像 NAI 提示词的代码块**都会多出一个「🎨 生图」按钮，点一下直接出图并把结果贴在代码块下面 |
 | 本机接口 | `/nai-imagegen/api/*`，只回环，给面板读写配置与图库 |
@@ -48,14 +48,13 @@ pnpm install
 
 **Node 的 `fetch` 不读 Windows 系统代理**，而 `HTTPS_PROXY` / `NODE_USE_ENV_PROXY` 只在 Node **启动时**读取。插件不能重启宿主，所以**没有依赖启动变量**——它自己实现了一条 `CONNECT` 隧道（`lib/net.js`：裸 socket 做 CONNECT 握手，上面套 TLS，再交给 `node:https`），只用 Node 内建模块。
 
-默认行为（`proxy` 留空）：
+默认行为（`proxy` 留空为直连，按需可填 `auto` 跟随系统代理）：
 
 | 你的设置 | 插件的做法 |
 |---|---|
-| 开了 Windows 系统代理 | **自动用它** |
-| 没开系统代理 | 直连 |
-| `proxy` 填 `off` | 强制直连 |
-| `proxy` 填地址 | 用你给的 |
+| `proxy` 留空或 `off` | 直连（默认，适合中转站） |
+| `proxy` 填 `auto` / `system` | 自动读 Windows 系统代理，未开则直连 |
+| `proxy` 填地址 | 用你给的代理地址（如 `http://127.0.0.1:7890`） |
 
 **已实测**（真实账号，清空所有代理环境变量的前提下）：
 
@@ -249,7 +248,7 @@ ERR_MODULE_NOT_FOUND: Cannot find package '@deepseek-ai/dsh-tools'
 导入一次：
 
 ```powershell
-node import-artists.mjs "C:\Users\14552\Downloads\画师串9.28.json"
+node import-artists.mjs "<你的画师串目录>\画师串9.28.json"
 ```
 
 两个设计决定：
@@ -350,7 +349,7 @@ Scene UC:nude,completely nude,nipples,camera;###
 GET /nai-imagegen/api/doctor      # 或让 Agent 调 nai_doctor
 ```
 
-真机上是 **39 项**：
+真机上按组逐项自检：
 
 | 组 | 检查什么 |
 |---|---|
@@ -401,7 +400,7 @@ node tests/live-panel.mjs
 
 它用**运行中宿主真实返回的** `/status`、`/keys`、`/artists` 去渲染侧栏面板组件，断言每把真 key 的标签与指纹、真实画师串总数与名称、缩略图 URL、输出目录都落到了组件树上，并真的取一张参考图验证是有效 PNG。这是没有浏览器时最接近「打开侧栏看一眼」的证据。
 
-**306 项断言，覆盖十个接缝：**
+**离线验证套件覆盖主要接缝：**
 
 0. **不 import 宿主包** —— 扫描全部源码（剥掉注释后），断言没有任何 `from '@deepseek-ai/…'` 或 `require('@deepseek-ai/…')`；客户端 bundle 只允许 require `react`。**这条是踩坑之后加的**，理由见下一节。
 1. **手写 ZIP 解包器** —— 同时对着**独立实现**产出的归档（Node 生成真 PNG，.NET `ZipArchive` 打包）和**自建**归档验证；并验证非归档输入被拒绝。
@@ -509,7 +508,7 @@ Invoke-WebRequest http://127.0.0.1:3080/nai-imagegen/api/status -UseBasicParsing
 ## 结构
 
 ```
-index.js           宿主半侧：注册 15 个 nai_* 工具 + /nai-imagegen/api 路由
+index.js           宿主半侧：注册 18 个 nai_* 工具 + /nai-imagegen/api 路由
 client.js          浏览器半侧：手写预构建 CJS bundle（无构建步骤）
 cordis.patch.yml   bundle 自己声明的一行插件
 install.mjs        安装器（默认 dry-run）
@@ -520,7 +519,7 @@ lib/nai.js         NovelAI API 客户端 + 零依赖 ZIP 解包 + 种子读取
 lib/library.js     五库索引：检索 / 角色解析 / 重建
 lib/tool.js        本地的 defineTool 等价实现，见下一节
 lib/util.js        纯函数（digest、路径收敛）
-tests/verify.mjs   122 项离线断言（含桩宿主与假 NovelAI 服务端）
+tests/verify.mjs   离线断言套件（含桩宿主与假 NovelAI 服务端）
 ```
 
 **零外部依赖**：只有 Node 内建模块 + 两个注入的 DSH 服务（`webServer`、`tools`）。所以 `link:` 安装不下载、不构建，也没有版本兼容检查的负担。
