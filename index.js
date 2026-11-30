@@ -85,6 +85,12 @@ import {
   saveGalleryFolder,
   summarizeGalleryFolders
 } from './lib/gallery-folders.js'
+import {
+  deletePreciseRefPreset,
+  loadPreciseRefPresets,
+  readPreciseRefImage,
+  savePreciseRefPreset
+} from './lib/precise-refs.js'
 import { MODEL_OPTIONS, inpaintingModelFor, modelFamily } from './lib/models.js'
 import { LOG_DIR, clearLog, flushLog, logDays, logEvent, logFileOf, readLog } from './lib/log.js'
 import {
@@ -822,13 +828,15 @@ function preciseRefRowsFromBody(raw) {
     if (!row || typeof row !== 'object') continue
     const dataUrl = typeof row.dataUrl === 'string' ? row.dataUrl.trim() : ''
     const base64 = typeof row.base64 === 'string' ? row.base64.trim() : ''
+    const presetId = typeof row.presetId === 'string' ? row.presetId.trim() : ''
     const characterId = typeof row.characterId === 'string' ? row.characterId.trim() : ''
     const galleryName = typeof row.galleryName === 'string' ? row.galleryName.trim() : ''
     const sourceName = typeof row.sourceName === 'string' ? row.sourceName.trim() : ''
-    if (!dataUrl && !base64 && !characterId && !galleryName && !sourceName) continue
+    if (!dataUrl && !base64 && !presetId && !characterId && !galleryName && !sourceName) continue
     out.push({
       ...(dataUrl ? { dataUrl } : {}),
       ...(base64 ? { base64 } : {}),
+      ...(presetId ? { presetId } : {}),
       ...(characterId ? { characterId } : {}),
       ...(galleryName ? { galleryName } : {}),
       ...(sourceName ? { sourceName } : {}),
@@ -864,7 +872,17 @@ function vibeRowsFromBody(raw) {
       continue
     }
     if (row === null || typeof row !== 'object') continue
+    const base64 = typeof row.base64 === 'string' ? row.base64.trim() : ''
     const name = String(row.file ?? row.name ?? '').trim()
+    if (base64 !== '') {
+      out.push({
+        base64,
+        file: name || 'vibe.naiv4vibe',
+        info: parseOptionalNumber(row.info) ?? 0.6,
+        strength: parseOptionalNumber(row.strength) ?? 0.6
+      })
+      continue
+    }
     if (name === '') continue
     out.push({
       file: name,
@@ -1319,6 +1337,9 @@ async function resolvePreciseRefs(options, config, outputDir, sourceDir) {
       base64 = row.base64.trim().replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '')
     } else if (typeof row.dataUrl === 'string' && row.dataUrl.trim() !== '') {
       base64 = row.dataUrl.trim().replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '')
+    } else if (row.presetId) {
+      const read = await readPreciseRefImage(row.presetId)
+      base64 = read.bytes.toString('base64')
     } else if (row.characterId) {
       let bytes
       try {
@@ -4584,6 +4605,59 @@ export function apply(ctx) {
         const body = await readJsonBody(req)
         const names = Array.isArray(body.names) ? body.names : body.name ? [body.name] : []
         return sendJson(res, 200, await assignGalleryFolder({ names, folderId: body.folderId }))
+      }
+
+      // -------------------------------------------- precise reference presets --
+      if (method === 'GET' && route === '/precise-refs') {
+        return sendJson(res, 200, await loadPreciseRefPresets())
+      }
+
+      if (method === 'GET' && route === '/precise-ref-image') {
+        const read = await readPreciseRefImage(url.searchParams.get('id'))
+        res.writeHead(200, {
+          'Content-Type': read.mime,
+          'Cache-Control': 'private, max-age=86400',
+          'Content-Length': read.bytes.length
+        })
+        return res.end(read.bytes)
+      }
+
+      if (method === 'POST' && route === '/precise-refs/save') {
+        const body = await readJsonBody(req, MAX_IMAGE_BODY_BYTES)
+        const config = await load()
+        let imageBytes = null
+        if (typeof body.dataUrl === 'string' && body.dataUrl.trim() !== '') {
+          const clean = body.dataUrl.trim().replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '')
+          imageBytes = Buffer.from(clean, 'base64')
+        } else if (typeof body.base64 === 'string' && body.base64.trim() !== '') {
+          imageBytes = Buffer.from(body.base64.trim(), 'base64')
+        } else if (body.characterId) {
+          imageBytes = await readFile(characterCoverFile(String(body.characterId)))
+        } else if (body.galleryName) {
+          const read = await readSandboxedFile(await outputDirOf(config), String(body.galleryName), { extensions: SOURCE_EXTENSIONS })
+          imageBytes = read.bytes
+        } else if (body.sourceName) {
+          const read = await readBaseImage(await sourceDirOf(config), String(body.sourceName))
+          imageBytes = read.bytes
+        }
+        return sendJson(
+          res,
+          200,
+          await savePreciseRefPreset({
+            id: body.id,
+            label: body.label,
+            type: body.type,
+            strength: body.strength,
+            fidelity: body.fidelity,
+            preferSameOutfit: body.preferSameOutfit === true,
+            imageBytes
+          })
+        )
+      }
+
+      if (method === 'POST' && route === '/precise-refs/delete') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, await deletePreciseRefPreset(body.id))
       }
 
       if (method === 'GET' && route === '/gallery/stats') {

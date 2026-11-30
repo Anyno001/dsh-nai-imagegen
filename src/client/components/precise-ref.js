@@ -4,23 +4,31 @@ const { API } = require('../api.js')
 const h = React.createElement
 
 /**
- * NovelAI V4.5 / V5 Precise Reference card (Character / Style / Character&Style / V5 Outfit).
+ * NovelAI V4.5 / V5 Precise Reference card (Character / Style / Character&Style / V5 Outfit)
+ * with local saved-preset reuse.
  *
- * Props:
- *   model          - active model id (e.g. 'nai-diffusion-5-full')
- *   refs           - [{ id, previewUrl, dataUrl?, characterId?, galleryName?, label, type, strength, fidelity, preferSameOutfit }]
- *   onChange       - (nextRefs) => void
- *   characters     - character list (for picking character covers)
- *   shots          - recent gallery shots (for picking gallery works)
- *   t              - i18n lookup
+ * V5 (Nov 24, 2026 spec): hides Fidelity slider, exposes Strength 0–5, Outfit, and Prefer same outfit.
+ * V4.5: exposes Strength 0–1 + Fidelity 0–1 + Character / Style / Character&Style.
  */
-function PreciseRefCard({ model = '', refs = [], onChange, characters = [], shots = [], t }) {
+function PreciseRefCard({
+  model = '',
+  refs = [],
+  onChange,
+  characters = [],
+  shots = [],
+  savedPresets = [],
+  onSavePreset,
+  onDeletePreset,
+  compact = false,
+  t
+}) {
   const isV5 = /^nai-diffusion-5/.test(String(model))
   const isV45 = /^nai-diffusion-4-5/.test(String(model))
   const supported = isV5 || isV45
   const maxStrength = isV5 ? 5 : 1
   const fileInput = React.useRef(null)
-  const [pickSource, setPickSource] = React.useState('') // '' | 'char' | 'gallery'
+  const [pickSource, setPickSource] = React.useState('') // '' | 'saved' | 'char' | 'gallery'
+  const [savingId, setSavingId] = React.useState('')
 
   const charsWithCover = React.useMemo(
     () => (characters ?? []).filter((c) => c && c.hasCover === true),
@@ -66,6 +74,16 @@ function PreciseRefCard({ model = '', refs = [], onChange, characters = [], shot
     }
   }
 
+  const handleSavePreset = async (row) => {
+    if (typeof onSavePreset !== 'function') return
+    setSavingId(row.id)
+    try {
+      await onSavePreset(row)
+    } finally {
+      setSavingId('')
+    }
+  }
+
   if (!supported) {
     return h('p', { className: 'nai-s-hint' }, t('preciseRefUnsupported'))
   }
@@ -77,10 +95,15 @@ function PreciseRefCard({ model = '', refs = [], onChange, characters = [], shot
     ...(isV5 ? [['outfit', t('preciseRefTypeOutfit')]] : [])
   ]
 
+  const typeLabelOf = (val) => {
+    const found = typeOptions.find(([k]) => k === val)
+    return found ? found[1] : val
+  }
+
   return h(
     'div',
     { className: 'nai-s-stack' },
-    h('p', { className: 'nai-s-hint' }, isV5 ? t('preciseRefHintV5') : t('preciseRefHintV45')),
+    compact ? null : h('p', { className: 'nai-s-hint' }, isV5 ? t('preciseRefHintV5') : t('preciseRefHintV45')),
     h(
       'div',
       { className: 'nai-s-row' },
@@ -95,6 +118,21 @@ function PreciseRefCard({ model = '', refs = [], onChange, characters = [], shot
         },
         `＋ ${t('preciseRefUpload')}`
       ),
+      savedPresets.length > 0
+        ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'nai-s-btn',
+              'data-kind': 'ghost',
+              'data-size': 's',
+              'aria-pressed': pickSource === 'saved' ? 'true' : 'false',
+              disabled: refs.length >= 6,
+              onClick: () => setPickSource((cur) => (cur === 'saved' ? '' : 'saved'))
+            },
+            `${t('preciseRefSaved')} (${savedPresets.length})`
+          )
+        : null,
       charsWithCover.length > 0
         ? h(
             'button',
@@ -144,6 +182,57 @@ function PreciseRefCard({ model = '', refs = [], onChange, characters = [], shot
         : null,
       h('input', { ref: fileInput, type: 'file', accept: 'image/png,image/jpeg,image/webp', multiple: true, hidden: true, onChange: onFilePick })
     ),
+
+    pickSource === 'saved'
+      ? h(
+          'div',
+          { className: 'nai-s-pref-picker' },
+          savedPresets.map((preset) => {
+            const url = `${API}/precise-ref-image?id=${encodeURIComponent(preset.id)}`
+            return h(
+              'div',
+              { key: preset.id, className: 'nai-s-pref-pick-wrap' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'nai-s-pref-pick',
+                  title: `${preset.label} · ${typeLabelOf(preset.type)} · ${preset.strength}`,
+                  onClick: () => {
+                    addRef({
+                      previewUrl: url,
+                      presetId: preset.id,
+                      label: preset.label,
+                      type: !isV5 && preset.type === 'outfit' ? 'character' : preset.type,
+                      strength: Math.min(maxStrength, Number(preset.strength ?? 1)),
+                      fidelity: Number(preset.fidelity ?? 1),
+                      preferSameOutfit: preset.preferSameOutfit === true
+                    })
+                    setPickSource('')
+                  }
+                },
+                h('img', { src: url, alt: preset.label, loading: 'lazy' }),
+                h('span', null, preset.label)
+              ),
+              typeof onDeletePreset === 'function'
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'nai-s-pref-pick-del',
+                      title: t('sideRemove'),
+                      onClick: (e) => {
+                        e.stopPropagation()
+                        onDeletePreset(preset.id)
+                      }
+                    },
+                    '×'
+                  )
+                : null
+            )
+          })
+        )
+      : null,
 
     pickSource === 'char'
       ? h(
@@ -208,6 +297,21 @@ function PreciseRefCard({ model = '', refs = [], onChange, characters = [], shot
             { className: 'nai-s-row' },
             h('span', { className: 'nai-s-pref-name', title: row.label }, row.label),
             h('span', { className: 'nai-s-sp' }),
+            typeof onSavePreset === 'function' && !row.presetId
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'nai-s-btn',
+                    'data-kind': 'ghost',
+                    'data-size': 's',
+                    disabled: savingId === row.id,
+                    title: t('preciseRefSaveHint'),
+                    onClick: () => handleSavePreset(row)
+                  },
+                  savingId === row.id ? '…' : `☆ ${t('preciseRefSaveBtn')}`
+                )
+              : null,
             h(
               'button',
               {
@@ -238,38 +342,53 @@ function PreciseRefCard({ model = '', refs = [], onChange, characters = [], shot
               )
             )
           ),
-          h(
-            'div',
-            { className: 'nai-s-grid' },
-            h(
-              'label',
-              { className: 'nai-s-field' },
-              h('span', { className: 'nai-s-label' }, `${t('preciseRefStrength')} ${Number(row.strength ?? 1).toFixed(2)}`),
-              h('input', {
-                className: 'nai-s-range',
-                type: 'range',
-                min: 0,
-                max: maxStrength,
-                step: 0.05,
-                value: Math.min(maxStrength, Number(row.strength ?? 1)),
-                onChange: (event) => updateRef(row.id, { strength: Number(event.target.value) })
-              })
-            ),
-            h(
-              'label',
-              { className: 'nai-s-field' },
-              h('span', { className: 'nai-s-label' }, `${t('preciseRefFidelity')} ${Number(row.fidelity ?? 1).toFixed(2)}`),
-              h('input', {
-                className: 'nai-s-range',
-                type: 'range',
-                min: 0,
-                max: 1,
-                step: 0.05,
-                value: Number(row.fidelity ?? 1),
-                onChange: (event) => updateRef(row.id, { fidelity: Number(event.target.value) })
-              })
-            )
-          ),
+          isV5
+            ? h(
+                'label',
+                { className: 'nai-s-field' },
+                h('span', { className: 'nai-s-label' }, `${t('preciseRefStrength')} ${Number(row.strength ?? 1).toFixed(2)}`),
+                h('input', {
+                  className: 'nai-s-range',
+                  type: 'range',
+                  min: 0,
+                  max: maxStrength,
+                  step: 0.05,
+                  value: Math.min(maxStrength, Number(row.strength ?? 1)),
+                  onChange: (event) => updateRef(row.id, { strength: Number(event.target.value) })
+                })
+              )
+            : h(
+                'div',
+                { className: 'nai-s-grid' },
+                h(
+                  'label',
+                  { className: 'nai-s-field' },
+                  h('span', { className: 'nai-s-label' }, `${t('preciseRefStrength')} ${Number(row.strength ?? 1).toFixed(2)}`),
+                  h('input', {
+                    className: 'nai-s-range',
+                    type: 'range',
+                    min: 0,
+                    max: maxStrength,
+                    step: 0.05,
+                    value: Math.min(maxStrength, Number(row.strength ?? 1)),
+                    onChange: (event) => updateRef(row.id, { strength: Number(event.target.value) })
+                  })
+                ),
+                h(
+                  'label',
+                  { className: 'nai-s-field' },
+                  h('span', { className: 'nai-s-label' }, `${t('preciseRefFidelity')} ${Number(row.fidelity ?? 1).toFixed(2)}`),
+                  h('input', {
+                    className: 'nai-s-range',
+                    type: 'range',
+                    min: 0,
+                    max: 1,
+                    step: 0.05,
+                    value: Number(row.fidelity ?? 1),
+                    onChange: (event) => updateRef(row.id, { fidelity: Number(event.target.value) })
+                  })
+                )
+              ),
           isV5 && (row.type === 'character' || row.type === 'character&style')
             ? h(
                 'label',

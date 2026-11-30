@@ -694,5 +694,18 @@ module.exports = {
       preciseRefStrength: 'Strength',
       preciseRefFidelity: 'Fidelity',
       preciseRefSameOutfit: 'Prefer same outfit (V5)',
-      preciseRefPill: 'Precise Ref'
+      preciseRefPill: 'Precise Ref',
+      preciseRefSaved: 'Saved refs',
+      preciseRefSaveBtn: 'Save preset',
+      preciseRefSaveHint: 'Save this reference image and its settings locally for 1-click reuse',
+      preciseRefSavedToast: 'Saved to Precise Reference presets',
+      preciseRefAddedToast: 'Added to Precise Reference',
+      preciseRefCharBtn: 'Precise Ref',
+      preciseRefSharedTitle: 'Precise Reference (shared with Create)',
+      aspectRatioLabel: 'Aspect ratio',
+      samplingMore: 'Params',
+      samplingLess: 'Hide',
+      vibeImportFile: 'Import .naiv4vibe',
+      vibeFileLoaded: 'Loaded pre-encoded .naiv4vibe (no re-encoding cost)',
+      vibeV5Note: 'Vibe Transfer is not yet available on NovelAI V5; use Precise Reference (Style mode) above.'
     }

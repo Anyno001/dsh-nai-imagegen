@@ -2589,6 +2589,49 @@ await check('buildPayload encodes NovelAI V4.5 and V5 Precise Reference (charact
   )
 })
 
+await check('precise reference presets save, list, serve image, and delete cleanly via HTTP routes', async () => {
+  // Minimal valid 1x1 PNG
+  const png1x1 = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+    'hex'
+  )
+  const dataUrl = `data:image/png;base64,${png1x1.toString('base64')}`
+
+  const saved = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/precise-refs/save',
+    body: JSON.stringify({
+      label: '看板娘设定图',
+      type: 'outfit',
+      strength: 2.2,
+      fidelity: 0.9,
+      preferSameOutfit: true,
+      dataUrl
+    })
+  })
+  assert.equal(saved.status, 200, saved.body)
+  const item = JSON.parse(saved.body).item
+  assert.equal(item.label, '看板娘设定图')
+  assert.equal(item.type, 'outfit')
+  assert.equal(item.strength, 2.2)
+
+  const listed = await call(handler, { url: '/nai-imagegen/api/precise-refs' })
+  assert.equal(listed.status, 200)
+  assert.ok(JSON.parse(listed.body).items.some((r) => r.id === item.id))
+
+  const imgRes = await call(handler, { url: `/nai-imagegen/api/precise-ref-image?id=${encodeURIComponent(item.id)}` })
+  assert.equal(imgRes.status, 200)
+  assert.equal(imgRes.headers['Content-Type'], 'image/png')
+
+  const deleted = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/precise-refs/delete',
+    body: JSON.stringify({ id: item.id })
+  })
+  assert.equal(deleted.status, 200)
+  assert.equal(JSON.parse(deleted.body).items.some((r) => r.id === item.id), false)
+})
+
 // --------------------------------------------------------------------- report --
 if (failures.length > 0) {
   console.error(`\n${passed} passed, ${failures.length} failed`)

@@ -674,3 +674,166 @@ body[data-ds-dark-theme] .nai-s-swatch{background:hsl(var(--hue,220) 22% 26%);co
   color: var(--ink3);
   margin-left: 4px;
 }
+
+
+/* ---- v1.0.3: Visual aspect-ratio icon picker, top sampling strip & saved precise-ref presets ---- */
+.nai-s-sampling-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg2);
+}
+.nai-s-sampling-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+.nai-s-sampling-dock-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.nai-s-sampling-dock-meta {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+  font-size: 11px;
+  color: var(--ink3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nai-s-ratios {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.nai-s-ratio-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--ink2);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
+}
+.nai-s-ratio-btn:hover {
+  border-color: var(--ink3);
+  color: var(--ink);
+}
+.nai-s-ratio-btn:active {
+  transform: scale(0.985);
+}
+.nai-s-ratio-btn[aria-pressed='true'] {
+  border-color: var(--ink);
+  background: var(--bg2);
+  color: var(--ink);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--ink);
+}
+.nai-s-ratio-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+.nai-s-ratio-btn[aria-pressed='true'] .nai-s-ratio-icon {
+  background: color-mix(in srgb, var(--ink) 11%, transparent);
+}
+.nai-s-ratio-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.nai-s-ratio-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+.nai-s-ratio-tag {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink3);
+}
+.nai-s-ratio-btn[aria-pressed='true'] .nai-s-ratio-tag {
+  background: var(--ink);
+  color: var(--bg);
+}
+.nai-s-ratio-dim {
+  font-size: 10.5px;
+  color: var(--ink3);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.nai-s-ratios-compact .nai-s-ratio-btn {
+  padding: 6px 8px;
+  gap: 6px;
+}
+.nai-s-ratios-compact .nai-s-ratio-icon {
+  width: 22px;
+  height: 22px;
+}
+.nai-s-sampling-dock-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.nai-s-pref-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--ink) 2%, transparent);
+}
+.nai-s-pref-pick-wrap {
+  position: relative;
+  display: flex;
+}
+.nai-s-pref-pick-wrap > .nai-s-pref-pick {
+  width: 100%;
+}
+.nai-s-pref-pick-del {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 99px;
+  border: none;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.nai-s-pref-pick-del:hover {
+  background: var(--bad, #d33);
+}

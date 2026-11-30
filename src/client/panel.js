@@ -20,6 +20,7 @@ const { SessionTimeline } = require('./components/session-timeline.js')
 const { GalleryInspector } = require('./components/gallery-inspector.js')
 const { FolderBar } = require('./components/folder-bar.js')
 const { PreciseRefCard } = require('./components/precise-ref.js')
+const { AspectRatioPicker } = require('./components/aspect-picker.js')
 const { AboutTab } = require('./tabs/about.js')
 
 function NaiPanel(props) {
@@ -116,6 +117,8 @@ function NaiPanel(props) {
   const galleryFolderRef = React.useRef('')
   galleryFolderRef.current = galleryFolder
   const [preciseRefs, setPreciseRefs] = React.useState([])
+  const [preciseRefPresets, setPreciseRefPresets] = React.useState([])
+  const [samplingOpen, setSamplingOpen] = React.useState(false)
   const [marketMode, setMarketMode] = React.useState('local') // 'local' | 'danbooru'
   const [dbQuery, setDbQuery] = React.useState('')
   const [dbCategory, setDbCategory] = React.useState('')
@@ -1331,6 +1334,84 @@ function NaiPanel(props) {
       setMarket({ catalog: null, error: routeError(err) })
     }
   }, [])
+  const loadPreciseRefPresets = React.useCallback(async () => {
+    try {
+      const body = await api('/precise-refs')
+      setPreciseRefPresets(Array.isArray(body?.items) ? body.items : [])
+    } catch {
+      setPreciseRefPresets([])
+    }
+  }, [])
+  const onSavePreciseRefPreset = async (row) => {
+    try {
+      const body = await api('/precise-refs/save', {
+        method: 'POST',
+        body: JSON.stringify({
+          label: row.label || '参考图',
+          type: row.type || 'character',
+          strength: Number(row.strength ?? 1),
+          fidelity: Number(row.fidelity ?? 1),
+          preferSameOutfit: row.preferSameOutfit === true,
+          ...(row.dataUrl ? { dataUrl: row.dataUrl } : {}),
+          ...(row.characterId ? { characterId: row.characterId } : {}),
+          ...(row.galleryName ? { galleryName: row.galleryName } : {})
+        })
+      })
+      setPreciseRefPresets(Array.isArray(body?.items) ? body.items : [])
+      if (body?.item?.id) {
+        const url = `${API}/precise-ref-image?id=${encodeURIComponent(body.item.id)}`
+        setPreciseRefs((list) =>
+          list.map((item) => (item.id === row.id ? { ...item, presetId: body.item.id, previewUrl: url, dataUrl: undefined } : item))
+        )
+      }
+      pushToast(t('preciseRefSavedToast'), 'ok')
+    } catch (err) {
+      setError(routeError(err))
+      pushToast(routeError(err), 'bad')
+    }
+  }
+  const onDeletePreciseRefPreset = async (id) => {
+    try {
+      const body = await api('/precise-refs/delete', { method: 'POST', body: JSON.stringify({ id }) })
+      setPreciseRefPresets(Array.isArray(body?.items) ? body.items : [])
+    } catch (err) {
+      setError(routeError(err))
+    }
+  }
+  const onPickAspectRatio = async (w, hh) => {
+    setForm((prev) => (prev ? { ...prev, width: w, height: hh } : prev))
+    setCallSize(null)
+    try {
+      await api('/config', { method: 'POST', body: JSON.stringify({ width: w, height: hh }) })
+      setBaseline((prev) => (prev ? { ...prev, width: w, height: hh } : prev))
+      setStatus((prev) => (prev ? { ...prev, width: w, height: hh } : prev))
+    } catch (err) {
+      setError(routeError(err))
+    }
+  }
+  const addCharacterAsPreciseRef = (character) => {
+    if (!character || !character.hasCover) return
+    const url = `${API}/character-image?id=${encodeURIComponent(character.id)}&v=${encodeURIComponent(character.coverVersion ?? '')}`
+    setPreciseRefs((list) => {
+      if (list.some((r) => r.characterId === character.id)) return list
+      if (list.length >= 6) return list
+      return [
+        ...list,
+        {
+          id: `pr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          previewUrl: url,
+          characterId: character.id,
+          label: character.name,
+          type: 'character',
+          strength: 1,
+          fidelity: 1,
+          preferSameOutfit: false
+        }
+      ]
+    })
+    setSideNav('create')
+    pushToast(`${t('preciseRefAddedToast')}：${character.name}`, 'ok')
+  }
   /** The active preset entry of one kind, or null. */
   const presetItemOf = (data, kind) => {
     const view = data?.kinds?.[kind]
@@ -1355,6 +1436,7 @@ function NaiPanel(props) {
     loadLlm()
     loadChars()
     loadMarket()
+    loadPreciseRefPresets()
   }, [side])
   React.useEffect(() => {
     if (!side || sideNav !== 'settings') return
@@ -1710,16 +1792,23 @@ function NaiPanel(props) {
     if (override !== undefined) out.artistOverride = override
     const seed = Number(seedText)
     if (seedText.trim() !== '' && Number.isInteger(seed) && seed > 0) out.seed = seed
-    // 氛围转移: names already inside the source directory (uploadVibes ran
-    // before the request). A reference list is only sent when non-empty, so
-    // an untouched panel produces byte-identical requests to before.
-    const names = vibeNames()
-    if (names.length > 0) {
-      out.vibes = names.map((file) => ({ file, strength: vibeStrength, info: vibeInfo }))
+    // 氛围转移: supports both uploaded image filenames and pre-encoded `.naiv4vibe` tensors.
+    const resolvedVibes = vibes
+      .map((row, idx) => {
+        if (row.encodedBase64) {
+          return { base64: row.encodedBase64, file: row.name || 'vibe.naiv4vibe', strength: vibeStrength, info: row.info ?? vibeInfo }
+        }
+        const file = uploadedVibes.current?.[idx] || row.uploaded || ''
+        return file ? { file, strength: vibeStrength, info: vibeInfo } : null
+      })
+      .filter(Boolean)
+    if (resolvedVibes.length > 0) {
+      out.vibes = resolvedVibes
     }
     if (preciseRefs.length > 0) {
       out.preciseRefs = preciseRefs.map((row) => ({
         ...(row.dataUrl ? { dataUrl: row.dataUrl } : {}),
+        ...(row.presetId ? { presetId: row.presetId } : {}),
         ...(row.characterId ? { characterId: row.characterId } : {}),
         ...(row.galleryName ? { galleryName: row.galleryName } : {}),
         label: row.label ?? '',
@@ -1845,13 +1934,49 @@ function NaiPanel(props) {
     }
   }
   // ---------------------------------------------------------- 氛围转移 --
-  /** Take one vibe reference from a picked/dropped/pasted file. */
+  /** Take one vibe reference from an image file or a pre-encoded `.naiv4vibe` JSON file. */
   const takeVibe = async (file) => {
     if (vibes.length >= 3) {
       setError(t('vibeLimit'))
       return
     }
     try {
+      if (/\.naiv4vibe$/i.test(file.name) || file.type === 'application/json') {
+        const parsed = JSON.parse(await file.text())
+        const encodings = parsed?.encodings && typeof parsed.encodings === 'object' ? parsed.encodings : null
+        let chosen = null
+        if (encodings) {
+          const buckets = Object.values(encodings).filter((b) => b && typeof b === 'object')
+          for (const bucket of buckets) {
+            const first = Object.values(bucket).find((v) => v && typeof v.encoding === 'string' && v.encoding !== '')
+            if (first) {
+              chosen = first
+              break
+            }
+          }
+        }
+        if (!chosen) throw new Error('无效的 .naiv4vibe 文件（未找到预编码向量）')
+        const preview = typeof parsed.image === 'string' && parsed.image !== ''
+          ? (parsed.image.startsWith('data:') ? parsed.image : `data:image/png;base64,${parsed.image}`)
+          : ''
+        setVibes((list) =>
+          list.length >= 3
+            ? list
+            : [
+                ...list,
+                {
+                  key: `v${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+                  name: String(parsed.name || file.name),
+                  dataUrl: preview,
+                  encodedBase64: chosen.encoding,
+                  info: Number(chosen?.params?.information_extracted) || 0.6,
+                  uploaded: ''
+                }
+              ]
+        )
+        pushToast(t('vibeFileLoaded'), 'ok')
+        return
+      }
       const read = await readImageFile(file)
       setVibes((list) =>
         list.length >= 3
@@ -1865,23 +1990,18 @@ function NaiPanel(props) {
   const dropVibe = (key) =>
     setVibes((list) => {
       const next = list.filter((row) => row.key !== key)
-      uploadedVibes.current = next.map((row) => row.uploaded).filter(Boolean)
+      uploadedVibes.current = next.map((row) => row.uploaded || '')
       return next
     })
-  /**
-   * The vibe references as the Host wants them: names inside the source
-   * directory.
-   *
-   * The panel holds data URLs because it needs the preview; the Host reads
-   * files, not bytes, so each reference is uploaded once through the same
-   * `source-upload` route the img2img tab uses and its name is returned.
-   * That keeps the sandbox boundary intact — nothing outside the source
-   * directory can ever be read.
-   */
   const uploadVibes = async () => {
     const out = []
     const next = []
     for (const row of vibes) {
+      if (row.encodedBase64) {
+        out.push('')
+        next.push(row)
+        continue
+      }
       if (row.uploaded !== '') {
         out.push(row.uploaded)
         next.push(row)
@@ -3621,6 +3741,100 @@ function NaiPanel(props) {
       ? marketPool.filter((entry) => `${entry.key} ${entry.value}`.toLowerCase().includes(marketQ)).slice(0, 200)
       : marketPool.filter((entry) => marketLevels.every((level) => level.chosen === '' || entry.path[level.depth] === level.chosen)).slice(0, 300)
 
+    const activeModel = String(form?.model ?? status?.model ?? '')
+    const isV5Model = /^nai-diffusion-5/.test(activeModel)
+    const isV45Model = /^nai-diffusion-4-5/.test(activeModel)
+    const samplingSummary = `${activeModel.replace(/^nai-diffusion-/, '')} · ${form.width}×${form.height} · ${form.steps} · cfg ${form.scale} · ${String(form.sampler ?? '').replace(/^k_/, '')}${Number(form.cfgRescale) > 0 ? ` · rescale ${form.cfgRescale}` : ''}${form.variety === true ? ' · variety' : ''}${status?.transparentBackground === true && isV5Model ? ` · ${t('sideTransparent')}` : ''}`
+    const samplingDock = h(
+      'section',
+      { className: 'nai-s-sampling-dock' },
+      h(
+        'div',
+        {
+          className: 'nai-s-sampling-dock-head',
+          role: 'button',
+          tabIndex: 0,
+          'aria-expanded': samplingOpen ? 'true' : 'false',
+          onClick: () => setSamplingOpen((open) => !open),
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              setSamplingOpen((open) => !open)
+            }
+          }
+        },
+        h('span', { className: 'nai-s-sampling-dock-title' }, samplingOpen ? '▾' : '▸', ' ', t('sideSampling')),
+        h('span', { className: 'nai-s-sampling-dock-meta nai-s-mono', title: samplingSummary }, samplingSummary),
+        h('span', { className: 'nai-s-btn', 'data-kind': 'ghost', 'data-size': 's' }, samplingOpen ? t('samplingLess') : t('samplingMore'))
+      ),
+      h(AspectRatioPicker, {
+        width: form.width,
+        height: form.height,
+        compact: !samplingOpen,
+        onPick: onPickAspectRatio,
+        t
+      }),
+      samplingOpen
+        ? h(
+            'div',
+            { className: 'nai-s-sampling-dock-body' },
+            modelPicker(),
+            h(
+              'div',
+              { className: 'nai-s-grid' },
+              field('width', t('width'), { type: 'number', step: 64, mono: true }),
+              field('height', t('height'), { type: 'number', step: 64, mono: true }),
+              field('steps', t('steps'), { type: 'number', min: 1, max: 50, mono: true }),
+              field('scale', t('scale'), { type: 'number', step: 0.1, mono: true }),
+              field('sampler', t('sampler'), { list: 'nai-s-samplers', mono: true }),
+              h(
+                'label',
+                { className: 'nai-s-field' },
+                h('span', { className: 'nai-s-label' }, t('ucPreset')),
+                h('select', { className: 'nai-s-in', value: String(form.ucPreset ?? 3), onChange: set('ucPreset') }, ucNames.map((name, index) => h('option', { key: index, value: String(index) }, `${index} · ${name}`)))
+              ),
+              field('cfgRescale', 'CFG Rescale', { type: 'number', min: 0, max: 1, step: 0.01, mono: true }),
+              h(
+                'label',
+                { className: 'nai-s-field' },
+                h('span', { className: 'nai-s-label' }, t('sideNoiseSchedule')),
+                h(
+                  'select',
+                  {
+                    className: 'nai-s-in',
+                    value: isV5Model ? 'karras' : String(form.noiseSchedule ?? 'karras'),
+                    disabled: isV5Model,
+                    title: isV5Model ? t('sideNoiseV5') : undefined,
+                    onChange: set('noiseSchedule')
+                  },
+                  ['karras', 'native', 'exponential', 'polyexponential'].map((name) => h('option', { key: name, value: name }, name))
+                )
+              )
+            ),
+            isV45Model
+              ? switchRow('Variety+', t('sideVarietyHint'), form.variety === true, () => setForm((prev) => ({ ...prev, variety: prev.variety !== true })), false)
+              : null,
+            isV5Model
+              ? switchRow(t('sideTransparent'), t('sideTransparentHint'), status?.transparentBackground === true, onToggleTransparent, busy === 'transparent')
+              : h('p', { className: 'nai-s-hint' }, t('sideTransparentV5')),
+            /^nai-diffusion-3|^nai-diffusion-furry-3/.test(activeModel)
+              ? h(
+                  'label',
+                  { className: 'nai-s-field' },
+                  h('span', { className: 'nai-s-label' }, 'SMEA'),
+                  h(
+                    'select',
+                    { className: 'nai-s-in', value: String(form.smea ?? 'off'), onChange: set('smea') },
+                    [['off', t('sideOff')], ['smea', 'SMEA'], ['smea_dyn', 'SMEA DYN']].map(([value, text]) => h('option', { key: value, value }, text))
+                  ),
+                  h('span', { className: 'nai-s-hint' }, t('sideSmeaHint'))
+                )
+              : null,
+            heavy ? h('p', { className: 'nai-s-hint', style: { color: 'var(--warn)' } }, t('heaviest')) : null
+          )
+        : null
+    )
+
     const createPane = h(
       'div',
       { className: 'nai-s-pane', hidden: sideNav !== 'create' },
@@ -3631,6 +3845,7 @@ function NaiPanel(props) {
           'div',
           { className: 'nai-s-split-left' },
           styleArea('create'),
+          samplingDock,
 
       // 写提示词: natural language (+ reference image, references, characters) → caption.
       h(
@@ -3775,12 +3990,6 @@ function NaiPanel(props) {
                   )
                 )
               )
-            : null,
-          hasBooks
-            ? btn(t('sidePickRefs'), () => {
-                setLibView('books')
-                setSideNav('library')
-              }, { kind: 'ghost', size: 's' })
             : null,
           refImage !== null ? btn(t('sideRefToI2i'), refToImg2Img, { kind: 'ghost', size: 's', disabled: busy === 'upload' }) : null,
           // Per-write switches: the stored settings are the defaults, but a
@@ -4072,115 +4281,140 @@ function NaiPanel(props) {
               })
             )
           : null,
-        // ------------------------------------------------- 氛围转移 --
-        // Sits directly above the composer so the reference is visible next
-        // to the prompt it modifies, and collapses to one line while empty
-        // so the panel stays quiet for plain text-to-image work.
-        h(
-          'div',
-          {
-            className: 'nai-s-vibe',
-            'data-on': vibes.length > 0 ? '1' : '0',
-            'data-drop': vibeDrop ? '1' : undefined,
-            onDragOver: (event) => {
-              if ([...(event.dataTransfer?.items ?? [])].some((item) => item.kind === 'file')) {
-                event.preventDefault()
-                event.stopPropagation()
-                setVibeDrop(true)
-              }
-            },
-            onDragLeave: (event) => {
-              if (!event.currentTarget.contains(event.relatedTarget)) setVibeDrop(false)
-            },
-            onDrop: (event) => {
-              setVibeDrop(false)
-              const file = imageFromTransfer(event.dataTransfer)
-              if (file) {
-                event.preventDefault()
-                event.stopPropagation()
-                takeVibe(file)
-              }
-            },
-            onPaste: (event) => {
-              const file = imageFromTransfer(event.clipboardData)
-              if (file) {
-                event.preventDefault()
-                takeVibe(file)
-              }
-            }
-          },
-          h(
-            'div',
-            { className: 'nai-s-vibe-head' },
-            h('span', { className: 'nai-s-vibe-title' }, t('vibeTitle')),
-            h('span', { className: 'nai-s-sp' }),
-            vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, `${vibes.length}/3`) : null,
-            btn(t('vibeAdd'), () => vibeFileInput.current?.click(), {
-              kind: 'ghost',
-              size: 's',
-              title: t('vibeHint'),
-              disabled: vibes.length >= 3
-            })
-          ),
-          vibes.length === 0
-            ? h('span', { className: 'nai-s-hint' }, t('vibeEmpty'))
-            : h(
+        // --------------------------------- 视觉参考区（按模型自适应） --
+        // V5: promotes Precise Reference (V5's native Character/Style/Outfit ref)
+        // directly above the Render bar since Vibe Transfer is V4/V4.5-only.
+        // V4.5: shows Vibe Transfer (.naiv4vibe reuse supported) + Precise Reference.
+        isV5Model
+          ? h(
+              'div',
+              { className: 'nai-s-pref-box' },
+              h(
                 'div',
-                { className: 'nai-s-vibe-list' },
-                vibes.map((row) =>
-                  h(
-                    'span',
-                    { key: row.key, className: 'nai-s-tok', title: row.name },
-                    h('img', { src: row.dataUrl, alt: '' }),
-                    h('button', { type: 'button', 'aria-label': t('sideRemove'), onClick: () => dropVibe(row.key) }, '×')
-                  )
-                )
+                { className: 'nai-s-vibe-head' },
+                h('span', { className: 'nai-s-vibe-title' }, t('preciseRefTitle')),
+                h('span', { className: 'nai-s-sp' }),
+                h('span', { className: 'nai-s-hint nai-s-mono' }, preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'))
               ),
-          vibes.length > 0
-            ? h(
+              h(PreciseRefCard, {
+                model: activeModel,
+                refs: preciseRefs,
+                onChange: setPreciseRefs,
+                characters: charList,
+                shots,
+                savedPresets: preciseRefPresets,
+                onSavePreset: onSavePreciseRefPreset,
+                onDeletePreset: onDeletePreciseRefPreset,
+                compact: true,
+                t
+              }),
+              h('span', { className: 'nai-s-hint' }, t('vibeV5Note'))
+            )
+          : h(
+              'div',
+              {
+                className: 'nai-s-vibe',
+                'data-on': vibes.length > 0 ? '1' : '0',
+                'data-drop': vibeDrop ? '1' : undefined,
+                onDragOver: (event) => {
+                  if ([...(event.dataTransfer?.items ?? [])].some((item) => item.kind === 'file')) {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    setVibeDrop(true)
+                  }
+                },
+                onDragLeave: (event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget)) setVibeDrop(false)
+                },
+                onDrop: (event) => {
+                  setVibeDrop(false)
+                  const file = [...(event.dataTransfer?.files ?? [])].find((f) => /^image\//.test(f.type) || /\.naiv4vibe$/i.test(f.name)) ?? null
+                  if (file) {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    takeVibe(file)
+                  }
+                },
+                onPaste: (event) => {
+                  const file = imageFromTransfer(event.clipboardData)
+                  if (file) {
+                    event.preventDefault()
+                    takeVibe(file)
+                  }
+                }
+              },
+              h(
                 'div',
-                { className: 'nai-s-vibe-knobs' },
-                h(
-                  'label',
-                  { className: 'nai-s-vibe-knob', title: t('vibeStrengthHint') },
-                  h('span', null, `${t('vibeStrength')} ${vibeStrength.toFixed(2)}`),
-                  h('input', {
-                    type: 'range',
-                    min: 0,
-                    max: 1,
-                    step: 0.05,
-                    value: vibeStrength,
-                    onChange: (event) => setVibeStrength(Number(event.target.value))
-                  })
-                ),
-                h(
-                  'label',
-                  { className: 'nai-s-vibe-knob', title: t('vibeInfoHint') },
-                  h('span', null, `${t('vibeInfo')} ${vibeInfo.toFixed(2)}`),
-                  h('input', {
-                    type: 'range',
-                    min: 0,
-                    max: 1,
-                    step: 0.05,
-                    value: vibeInfo,
-                    onChange: (event) => setVibeInfo(Number(event.target.value))
-                  })
-                )
-              )
-            : null,
-          vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, t('vibeNote')) : null,
-          h('input', {
-            ref: vibeFileInput,
-            type: 'file',
-            accept: 'image/png,image/jpeg,image/webp',
-            style: { display: 'none' },
-            onChange: (event) => {
-              const file = event.target.files?.[0]
-              event.target.value = ''
-              if (file) takeVibe(file)
-            }
-          })
-        ),
+                { className: 'nai-s-vibe-head' },
+                h('span', { className: 'nai-s-vibe-title' }, t('vibeTitle')),
+                h('span', { className: 'nai-s-sp' }),
+                vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, `${vibes.length}/3`) : null,
+                btn(t('vibeAdd'), () => vibeFileInput.current?.click(), {
+                  kind: 'ghost',
+                  size: 's',
+                  title: `${t('vibeHint')} · ${t('vibeImportFile')}`,
+                  disabled: vibes.length >= 3
+                })
+              ),
+              vibes.length === 0
+                ? h('span', { className: 'nai-s-hint' }, t('vibeEmpty'))
+                : h(
+                    'div',
+                    { className: 'nai-s-vibe-list' },
+                    vibes.map((row) =>
+                      h(
+                        'span',
+                        { key: row.key, className: 'nai-s-tok', title: row.encodedBase64 ? `${row.name} (.naiv4vibe)` : row.name },
+                        row.dataUrl ? h('img', { src: row.dataUrl, alt: '' }) : h('span', { className: 'nai-s-mono', style: { padding: '0 4px', fontSize: 10 } }, 'VIBE'),
+                        h('button', { type: 'button', 'aria-label': t('sideRemove'), onClick: () => dropVibe(row.key) }, '×')
+                      )
+                    )
+                  ),
+              vibes.length > 0
+                ? h(
+                    'div',
+                    { className: 'nai-s-vibe-knobs' },
+                    h(
+                      'label',
+                      { className: 'nai-s-vibe-knob', title: t('vibeStrengthHint') },
+                      h('span', null, `${t('vibeStrength')} ${vibeStrength.toFixed(2)}`),
+                      h('input', {
+                        type: 'range',
+                        min: 0,
+                        max: 1,
+                        step: 0.05,
+                        value: vibeStrength,
+                        onChange: (event) => setVibeStrength(Number(event.target.value))
+                      })
+                    ),
+                    h(
+                      'label',
+                      { className: 'nai-s-vibe-knob', title: t('vibeInfoHint') },
+                      h('span', null, `${t('vibeInfo')} ${vibeInfo.toFixed(2)}`),
+                      h('input', {
+                        type: 'range',
+                        min: 0,
+                        max: 1,
+                        step: 0.05,
+                        value: vibeInfo,
+                        onChange: (event) => setVibeInfo(Number(event.target.value))
+                      })
+                    )
+                  )
+                : null,
+              vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, t('vibeNote')) : null,
+              h('input', {
+                ref: vibeFileInput,
+                type: 'file',
+                accept: 'image/png,image/jpeg,image/webp,.naiv4vibe,application/json',
+                style: { display: 'none' },
+                onChange: (event) => {
+                  const file = event.target.files?.[0]
+                  event.target.value = ''
+                  if (file) takeVibe(file)
+                }
+              })
+            ),
         h(
           'div',
           { className: 'nai-s-composer-bar', style: { borderTop: 0, flexWrap: 'wrap' } },
@@ -4231,19 +4465,24 @@ function NaiPanel(props) {
           ? h('span', { className: 'nai-s-pill', 'data-tone': 'warn' }, `${t('preciseRefPill')} ×${preciseRefs.length} (+${preciseRefs.length * 5} Anlas)`)
           : null
       ),
-      panelCard(
-        t('preciseRefTitle'),
-        preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'),
-        false,
-        h(PreciseRefCard, {
-          model: form?.model ?? status?.model ?? '',
-          refs: preciseRefs,
-          onChange: setPreciseRefs,
-          characters: charList,
-          shots,
-          t
-        })
-      ),
+      isV45Model
+        ? panelCard(
+            t('preciseRefTitle'),
+            preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'),
+            false,
+            h(PreciseRefCard, {
+              model: activeModel,
+              refs: preciseRefs,
+              onChange: setPreciseRefs,
+              characters: charList,
+              shots,
+              savedPresets: preciseRefPresets,
+              onSavePreset: onSavePreciseRefPreset,
+              onDeletePreset: onDeletePreciseRefPreset,
+              t
+            })
+          )
+        : null,
       panelCard(
         t('sideMarket'),
         marketMode === 'danbooru'
@@ -4454,79 +4693,6 @@ function NaiPanel(props) {
             t
           }),
           panelCard(
-            t('sideSampling'),
-            `${String(form.model ?? '').replace(/^nai-diffusion-/, '')} · ${form.width}×${form.height} · ${form.steps} · cfg ${form.scale} · ${String(form.sampler ?? '').replace(/^k_/, '')}${Number(form.cfgRescale) > 0 ? ` · rescale ${form.cfgRescale}` : ''}${form.variety === true ? ' · variety' : ''}${status?.transparentBackground === true && /^nai-diffusion-5/.test(String(status?.model)) ? ` · ${t('sideTransparent')}` : ''}`,
-            false,
-            modelPicker(),
-            h(
-              'div',
-              { className: 'nai-s-seg', role: 'group' },
-              [
-                ['p', t('sidePortrait'), 832, 1216],
-                ['l', t('sideLandscape'), 1216, 832],
-                ['s', t('sideSquare'), 1024, 1024]
-              ].map(([key, text, w, hh]) =>
-                h(
-                  'button',
-                  { key, type: 'button', 'aria-pressed': Number(form.width) === w && Number(form.height) === hh ? 'true' : 'false', onClick: () => setForm((prev) => ({ ...prev, width: w, height: hh })) },
-                  `${text} ${w}×${hh}`
-                )
-              )
-            ),
-            h(
-              'div',
-              { className: 'nai-s-grid' },
-              field('width', t('width'), { type: 'number', step: 64, mono: true }),
-              field('height', t('height'), { type: 'number', step: 64, mono: true }),
-              field('steps', t('steps'), { type: 'number', min: 1, max: 50, mono: true }),
-              field('scale', t('scale'), { type: 'number', step: 0.1, mono: true }),
-              field('sampler', t('sampler'), { list: 'nai-s-samplers', mono: true }),
-              h(
-                'label',
-                { className: 'nai-s-field' },
-                h('span', { className: 'nai-s-label' }, t('ucPreset')),
-                h('select', { className: 'nai-s-in', value: String(form.ucPreset ?? 3), onChange: set('ucPreset') }, ucNames.map((name, index) => h('option', { key: index, value: String(index) }, `${index} · ${name}`)))
-              ),
-              field('cfgRescale', 'CFG Rescale', { type: 'number', min: 0, max: 1, step: 0.01, mono: true }),
-              h(
-                'label',
-                { className: 'nai-s-field' },
-                h('span', { className: 'nai-s-label' }, t('sideNoiseSchedule')),
-                h(
-                  'select',
-                  {
-                    className: 'nai-s-in',
-                    value: /^nai-diffusion-5/.test(String(form.model)) ? 'karras' : String(form.noiseSchedule ?? 'karras'),
-                    disabled: /^nai-diffusion-5/.test(String(form.model)),
-                    title: /^nai-diffusion-5/.test(String(form.model)) ? t('sideNoiseV5') : undefined,
-                    onChange: set('noiseSchedule')
-                  },
-                  ['karras', 'native', 'exponential', 'polyexponential'].map((name) => h('option', { key: name, value: name }, name))
-                )
-              )
-            ),
-            /^nai-diffusion-4-5/.test(String(form.model))
-              ? switchRow('Variety+', t('sideVarietyHint'), form.variety === true, () => setForm((prev) => ({ ...prev, variety: prev.variety !== true })), false)
-              : null,
-            /^nai-diffusion-5/.test(String(form.model))
-              ? switchRow(t('sideTransparent'), t('sideTransparentHint'), status?.transparentBackground === true, onToggleTransparent, busy === 'transparent')
-              : h('p', { className: 'nai-s-hint' }, t('sideTransparentV5')),
-            /^nai-diffusion-3|^nai-diffusion-furry-3/.test(String(form.model))
-              ? h(
-                  'label',
-                  { className: 'nai-s-field' },
-                  h('span', { className: 'nai-s-label' }, 'SMEA'),
-                  h(
-                    'select',
-                    { className: 'nai-s-in', value: String(form.smea ?? 'off'), onChange: set('smea') },
-                    [['off', t('sideOff')], ['smea', 'SMEA'], ['smea_dyn', 'SMEA DYN']].map(([value, text]) => h('option', { key: value, value }, text))
-                  ),
-                  h('span', { className: 'nai-s-hint' }, t('sideSmeaHint'))
-                )
-              : null,
-            heavy ? h('p', { className: 'nai-s-hint', style: { color: 'var(--warn)' } }, t('heaviest')) : null
-          ),
-          panelCard(
             t('sideExtras'),
             [status?.header ? `+ ${status.header}` : t('sideNoHeader'), `${t('quality')} ${onOff(status?.qualityToggle === true)}`, `UC ${String(status?.negativePrompt ?? '').length}`].join(' · '),
             false,
@@ -4557,6 +4723,25 @@ function NaiPanel(props) {
       editTool === 'director'
         ? null
         : h('label', { className: 'nai-s-field' }, h('span', { className: 'nai-s-label' }, t('sideSharedPrompt')), promptBox(3)),
+      editTool !== 'director' && (isV5Model || isV45Model)
+        ? panelCard(
+            t('preciseRefSharedTitle'),
+            preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'),
+            preciseRefs.length > 0,
+            h(PreciseRefCard, {
+              model: activeModel,
+              refs: preciseRefs,
+              onChange: setPreciseRefs,
+              characters: charList,
+              shots,
+              savedPresets: preciseRefPresets,
+              onSavePreset: onSavePreciseRefPreset,
+              onDeletePreset: onDeletePreciseRefPreset,
+              compact: true,
+              t
+            })
+          )
+        : null,
       editTool !== 'director' && sentChars > 0 ? h('p', { className: 'nai-s-hint' }, `${t('sideEditWithChars')} ${sentChars}`) : null,
       // image-to-image
       h(
@@ -5393,6 +5578,13 @@ function NaiPanel(props) {
                       title: t('sideCharPickHint')
                     }),
                     h('span', { className: 'nai-s-sp' }),
+                    row.hasCover
+                      ? btn(t('preciseRefCharBtn'), () => addCharacterAsPreciseRef(row), {
+                          kind: 'ghost',
+                          size: 's',
+                          pressed: preciseRefs.some((r) => r.characterId === row.id) ? 'true' : 'false'
+                        })
+                      : null,
                     btn(busy === `charprev:${row.id}` ? `${t('sideCharRefRunning')} ${elapsed}s` : t('sideCharRefGen'), () => onCharPreview(row.id, { useArtist: true }), {
                       kind: 'ghost',
                       size: 's',

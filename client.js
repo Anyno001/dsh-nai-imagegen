@@ -122,6 +122,105 @@ window.__ModuleLoader__.load({
       }
 
     }
+    __modules["./components/aspect-picker.js"] = function(require, exports, module) {
+      const React = require('react')
+
+      const h = React.createElement
+
+      /**
+       * Visual proportional aspect-ratio icon buttons (Portrait 2:3 / Landscape 3:2 / Square 1:1).
+       *
+       * Renders crisp proportional SVG frames so users can identify and switch
+       * orientation at a glance instead of reading a plain text bar.
+       */
+      const PRESETS = [
+        {
+          key: 'portrait',
+          labelKey: 'sidePortrait',
+          ratio: '2:3',
+          width: 832,
+          height: 1216,
+          rect: { x: 5, y: 2, width: 14, height: 20, rx: 2.2 }
+        },
+        {
+          key: 'landscape',
+          labelKey: 'sideLandscape',
+          ratio: '3:2',
+          width: 1216,
+          height: 832,
+          rect: { x: 2, y: 5, width: 20, height: 14, rx: 2.2 }
+        },
+        {
+          key: 'square',
+          labelKey: 'sideSquare',
+          ratio: '1:1',
+          width: 1024,
+          height: 1024,
+          rect: { x: 3.5, y: 3.5, width: 17, height: 17, rx: 2.2 }
+        }
+      ]
+
+      function AspectRatioPicker({ width, height, onPick, compact = false, t }) {
+        const curW = Number(width)
+        const curH = Number(height)
+
+        return h(
+          'div',
+          {
+            className: compact ? 'nai-s-ratios nai-s-ratios-compact' : 'nai-s-ratios',
+            role: 'group',
+            'aria-label': t('aspectRatioLabel')
+          },
+          PRESETS.map((item) => {
+            const active = curW === item.width && curH === item.height
+            return h(
+              'button',
+              {
+                key: item.key,
+                type: 'button',
+                className: 'nai-s-ratio-btn',
+                'aria-pressed': active ? 'true' : 'false',
+                title: `${t(item.labelKey)} ${item.width}×${item.height} (${item.ratio})`,
+                onClick: () => onPick(item.width, item.height)
+              },
+              h(
+                'span',
+                { className: 'nai-s-ratio-icon', 'aria-hidden': 'true' },
+                h(
+                  'svg',
+                  { viewBox: '0 0 24 24', width: compact ? 18 : 22, height: compact ? 18 : 22, fill: 'none' },
+                  h('rect', {
+                    x: item.rect.x,
+                    y: item.rect.y,
+                    width: item.rect.width,
+                    height: item.rect.height,
+                    rx: item.rect.rx,
+                    stroke: 'currentColor',
+                    strokeWidth: active ? 1.8 : 1.4,
+                    fill: active ? 'currentColor' : 'none',
+                    fillOpacity: active ? 0.14 : 0
+                  })
+                )
+              ),
+              h(
+                'span',
+                { className: 'nai-s-ratio-meta' },
+                h(
+                  'span',
+                  { className: 'nai-s-ratio-title' },
+                  t(item.labelKey),
+                  h('span', { className: 'nai-s-ratio-tag nai-s-mono' }, item.ratio)
+                ),
+                h('span', { className: 'nai-s-ratio-dim nai-s-mono' }, `${item.width}×${item.height}`)
+              )
+            )
+          })
+        )
+      }
+
+      module.exports = { AspectRatioPicker }
+
+    }
     __modules["./components/command-palette.js"] = function(require, exports, module) {
       /**
        * Desktop Command Palette (`Ctrl+K` / `Cmd+K`) for rapid switching across
@@ -854,23 +953,31 @@ window.__ModuleLoader__.load({
       const h = React.createElement
 
       /**
-       * NovelAI V4.5 / V5 Precise Reference card (Character / Style / Character&Style / V5 Outfit).
+       * NovelAI V4.5 / V5 Precise Reference card (Character / Style / Character&Style / V5 Outfit)
+       * with local saved-preset reuse.
        *
-       * Props:
-       *   model          - active model id (e.g. 'nai-diffusion-5-full')
-       *   refs           - [{ id, previewUrl, dataUrl?, characterId?, galleryName?, label, type, strength, fidelity, preferSameOutfit }]
-       *   onChange       - (nextRefs) => void
-       *   characters     - character list (for picking character covers)
-       *   shots          - recent gallery shots (for picking gallery works)
-       *   t              - i18n lookup
+       * V5 (Nov 24, 2026 spec): hides Fidelity slider, exposes Strength 0–5, Outfit, and Prefer same outfit.
+       * V4.5: exposes Strength 0–1 + Fidelity 0–1 + Character / Style / Character&Style.
        */
-      function PreciseRefCard({ model = '', refs = [], onChange, characters = [], shots = [], t }) {
+      function PreciseRefCard({
+        model = '',
+        refs = [],
+        onChange,
+        characters = [],
+        shots = [],
+        savedPresets = [],
+        onSavePreset,
+        onDeletePreset,
+        compact = false,
+        t
+      }) {
         const isV5 = /^nai-diffusion-5/.test(String(model))
         const isV45 = /^nai-diffusion-4-5/.test(String(model))
         const supported = isV5 || isV45
         const maxStrength = isV5 ? 5 : 1
         const fileInput = React.useRef(null)
-        const [pickSource, setPickSource] = React.useState('') // '' | 'char' | 'gallery'
+        const [pickSource, setPickSource] = React.useState('') // '' | 'saved' | 'char' | 'gallery'
+        const [savingId, setSavingId] = React.useState('')
 
         const charsWithCover = React.useMemo(
           () => (characters ?? []).filter((c) => c && c.hasCover === true),
@@ -916,6 +1023,16 @@ window.__ModuleLoader__.load({
           }
         }
 
+        const handleSavePreset = async (row) => {
+          if (typeof onSavePreset !== 'function') return
+          setSavingId(row.id)
+          try {
+            await onSavePreset(row)
+          } finally {
+            setSavingId('')
+          }
+        }
+
         if (!supported) {
           return h('p', { className: 'nai-s-hint' }, t('preciseRefUnsupported'))
         }
@@ -927,10 +1044,15 @@ window.__ModuleLoader__.load({
           ...(isV5 ? [['outfit', t('preciseRefTypeOutfit')]] : [])
         ]
 
+        const typeLabelOf = (val) => {
+          const found = typeOptions.find(([k]) => k === val)
+          return found ? found[1] : val
+        }
+
         return h(
           'div',
           { className: 'nai-s-stack' },
-          h('p', { className: 'nai-s-hint' }, isV5 ? t('preciseRefHintV5') : t('preciseRefHintV45')),
+          compact ? null : h('p', { className: 'nai-s-hint' }, isV5 ? t('preciseRefHintV5') : t('preciseRefHintV45')),
           h(
             'div',
             { className: 'nai-s-row' },
@@ -945,6 +1067,21 @@ window.__ModuleLoader__.load({
               },
               `＋ ${t('preciseRefUpload')}`
             ),
+            savedPresets.length > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'nai-s-btn',
+                    'data-kind': 'ghost',
+                    'data-size': 's',
+                    'aria-pressed': pickSource === 'saved' ? 'true' : 'false',
+                    disabled: refs.length >= 6,
+                    onClick: () => setPickSource((cur) => (cur === 'saved' ? '' : 'saved'))
+                  },
+                  `${t('preciseRefSaved')} (${savedPresets.length})`
+                )
+              : null,
             charsWithCover.length > 0
               ? h(
                   'button',
@@ -994,6 +1131,57 @@ window.__ModuleLoader__.load({
               : null,
             h('input', { ref: fileInput, type: 'file', accept: 'image/png,image/jpeg,image/webp', multiple: true, hidden: true, onChange: onFilePick })
           ),
+
+          pickSource === 'saved'
+            ? h(
+                'div',
+                { className: 'nai-s-pref-picker' },
+                savedPresets.map((preset) => {
+                  const url = `${API}/precise-ref-image?id=${encodeURIComponent(preset.id)}`
+                  return h(
+                    'div',
+                    { key: preset.id, className: 'nai-s-pref-pick-wrap' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'nai-s-pref-pick',
+                        title: `${preset.label} · ${typeLabelOf(preset.type)} · ${preset.strength}`,
+                        onClick: () => {
+                          addRef({
+                            previewUrl: url,
+                            presetId: preset.id,
+                            label: preset.label,
+                            type: !isV5 && preset.type === 'outfit' ? 'character' : preset.type,
+                            strength: Math.min(maxStrength, Number(preset.strength ?? 1)),
+                            fidelity: Number(preset.fidelity ?? 1),
+                            preferSameOutfit: preset.preferSameOutfit === true
+                          })
+                          setPickSource('')
+                        }
+                      },
+                      h('img', { src: url, alt: preset.label, loading: 'lazy' }),
+                      h('span', null, preset.label)
+                    ),
+                    typeof onDeletePreset === 'function'
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'nai-s-pref-pick-del',
+                            title: t('sideRemove'),
+                            onClick: (e) => {
+                              e.stopPropagation()
+                              onDeletePreset(preset.id)
+                            }
+                          },
+                          '×'
+                        )
+                      : null
+                  )
+                })
+              )
+            : null,
 
           pickSource === 'char'
             ? h(
@@ -1058,6 +1246,21 @@ window.__ModuleLoader__.load({
                   { className: 'nai-s-row' },
                   h('span', { className: 'nai-s-pref-name', title: row.label }, row.label),
                   h('span', { className: 'nai-s-sp' }),
+                  typeof onSavePreset === 'function' && !row.presetId
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'nai-s-btn',
+                          'data-kind': 'ghost',
+                          'data-size': 's',
+                          disabled: savingId === row.id,
+                          title: t('preciseRefSaveHint'),
+                          onClick: () => handleSavePreset(row)
+                        },
+                        savingId === row.id ? '…' : `☆ ${t('preciseRefSaveBtn')}`
+                      )
+                    : null,
                   h(
                     'button',
                     {
@@ -1088,38 +1291,53 @@ window.__ModuleLoader__.load({
                     )
                   )
                 ),
-                h(
-                  'div',
-                  { className: 'nai-s-grid' },
-                  h(
-                    'label',
-                    { className: 'nai-s-field' },
-                    h('span', { className: 'nai-s-label' }, `${t('preciseRefStrength')} ${Number(row.strength ?? 1).toFixed(2)}`),
-                    h('input', {
-                      className: 'nai-s-range',
-                      type: 'range',
-                      min: 0,
-                      max: maxStrength,
-                      step: 0.05,
-                      value: Math.min(maxStrength, Number(row.strength ?? 1)),
-                      onChange: (event) => updateRef(row.id, { strength: Number(event.target.value) })
-                    })
-                  ),
-                  h(
-                    'label',
-                    { className: 'nai-s-field' },
-                    h('span', { className: 'nai-s-label' }, `${t('preciseRefFidelity')} ${Number(row.fidelity ?? 1).toFixed(2)}`),
-                    h('input', {
-                      className: 'nai-s-range',
-                      type: 'range',
-                      min: 0,
-                      max: 1,
-                      step: 0.05,
-                      value: Number(row.fidelity ?? 1),
-                      onChange: (event) => updateRef(row.id, { fidelity: Number(event.target.value) })
-                    })
-                  )
-                ),
+                isV5
+                  ? h(
+                      'label',
+                      { className: 'nai-s-field' },
+                      h('span', { className: 'nai-s-label' }, `${t('preciseRefStrength')} ${Number(row.strength ?? 1).toFixed(2)}`),
+                      h('input', {
+                        className: 'nai-s-range',
+                        type: 'range',
+                        min: 0,
+                        max: maxStrength,
+                        step: 0.05,
+                        value: Math.min(maxStrength, Number(row.strength ?? 1)),
+                        onChange: (event) => updateRef(row.id, { strength: Number(event.target.value) })
+                      })
+                    )
+                  : h(
+                      'div',
+                      { className: 'nai-s-grid' },
+                      h(
+                        'label',
+                        { className: 'nai-s-field' },
+                        h('span', { className: 'nai-s-label' }, `${t('preciseRefStrength')} ${Number(row.strength ?? 1).toFixed(2)}`),
+                        h('input', {
+                          className: 'nai-s-range',
+                          type: 'range',
+                          min: 0,
+                          max: maxStrength,
+                          step: 0.05,
+                          value: Math.min(maxStrength, Number(row.strength ?? 1)),
+                          onChange: (event) => updateRef(row.id, { strength: Number(event.target.value) })
+                        })
+                      ),
+                      h(
+                        'label',
+                        { className: 'nai-s-field' },
+                        h('span', { className: 'nai-s-label' }, `${t('preciseRefFidelity')} ${Number(row.fidelity ?? 1).toFixed(2)}`),
+                        h('input', {
+                          className: 'nai-s-range',
+                          type: 'range',
+                          min: 0,
+                          max: 1,
+                          step: 0.05,
+                          value: Number(row.fidelity ?? 1),
+                          onChange: (event) => updateRef(row.id, { fidelity: Number(event.target.value) })
+                        })
+                      )
+                    ),
                 isV5 && (row.type === 'character' || row.type === 'character&style')
                   ? h(
                       'label',
@@ -2963,7 +3181,20 @@ window.__ModuleLoader__.load({
             preciseRefStrength: 'Strength',
             preciseRefFidelity: 'Fidelity',
             preciseRefSameOutfit: 'Prefer same outfit (V5)',
-            preciseRefPill: 'Precise Ref'
+            preciseRefPill: 'Precise Ref',
+            preciseRefSaved: 'Saved refs',
+            preciseRefSaveBtn: 'Save preset',
+            preciseRefSaveHint: 'Save this reference image and its settings locally for 1-click reuse',
+            preciseRefSavedToast: 'Saved to Precise Reference presets',
+            preciseRefAddedToast: 'Added to Precise Reference',
+            preciseRefCharBtn: 'Precise Ref',
+            preciseRefSharedTitle: 'Precise Reference (shared with Create)',
+            aspectRatioLabel: 'Aspect ratio',
+            samplingMore: 'Params',
+            samplingLess: 'Hide',
+            vibeImportFile: 'Import .naiv4vibe',
+            vibeFileLoaded: 'Loaded pre-encoded .naiv4vibe (no re-encoding cost)',
+            vibeV5Note: 'Vibe Transfer is not yet available on NovelAI V5; use Precise Reference (Style mode) above.'
           }
 
     }
@@ -3669,7 +3900,20 @@ window.__ModuleLoader__.load({
             preciseRefStrength: '强度',
             preciseRefFidelity: '保真度',
             preciseRefSameOutfit: '保持原服装 (V5)',
-            preciseRefPill: '精准参考'
+            preciseRefPill: '精准参考',
+            preciseRefSaved: '常用参考',
+            preciseRefSaveBtn: '存为常用',
+            preciseRefSaveHint: '将此参考图与参数保存到本地常用参考夹，方便下次一键复用',
+            preciseRefSavedToast: '已保存到常用精准参考',
+            preciseRefAddedToast: '已加入精准参考',
+            preciseRefCharBtn: '精准参考',
+            preciseRefSharedTitle: '精准参考（与出图页共享）',
+            aspectRatioLabel: '画幅比例',
+            samplingMore: '详细参数',
+            samplingLess: '收起参数',
+            vibeImportFile: '导入 .naiv4vibe',
+            vibeFileLoaded: '已载入 .naiv4vibe 预编码氛围（免重复编码费）',
+            vibeV5Note: 'NovelAI V5 当前尚未开放传统氛围转移，请直接使用上方的精准参考（画风模式）。'
           }
 
     }
@@ -3858,6 +4102,7 @@ window.__ModuleLoader__.load({
       const { GalleryInspector } = require('./components/gallery-inspector.js')
       const { FolderBar } = require('./components/folder-bar.js')
       const { PreciseRefCard } = require('./components/precise-ref.js')
+      const { AspectRatioPicker } = require('./components/aspect-picker.js')
       const { AboutTab } = require('./tabs/about.js')
 
       function NaiPanel(props) {
@@ -3954,6 +4199,8 @@ window.__ModuleLoader__.load({
         const galleryFolderRef = React.useRef('')
         galleryFolderRef.current = galleryFolder
         const [preciseRefs, setPreciseRefs] = React.useState([])
+        const [preciseRefPresets, setPreciseRefPresets] = React.useState([])
+        const [samplingOpen, setSamplingOpen] = React.useState(false)
         const [marketMode, setMarketMode] = React.useState('local') // 'local' | 'danbooru'
         const [dbQuery, setDbQuery] = React.useState('')
         const [dbCategory, setDbCategory] = React.useState('')
@@ -5169,6 +5416,84 @@ window.__ModuleLoader__.load({
             setMarket({ catalog: null, error: routeError(err) })
           }
         }, [])
+        const loadPreciseRefPresets = React.useCallback(async () => {
+          try {
+            const body = await api('/precise-refs')
+            setPreciseRefPresets(Array.isArray(body?.items) ? body.items : [])
+          } catch {
+            setPreciseRefPresets([])
+          }
+        }, [])
+        const onSavePreciseRefPreset = async (row) => {
+          try {
+            const body = await api('/precise-refs/save', {
+              method: 'POST',
+              body: JSON.stringify({
+                label: row.label || '参考图',
+                type: row.type || 'character',
+                strength: Number(row.strength ?? 1),
+                fidelity: Number(row.fidelity ?? 1),
+                preferSameOutfit: row.preferSameOutfit === true,
+                ...(row.dataUrl ? { dataUrl: row.dataUrl } : {}),
+                ...(row.characterId ? { characterId: row.characterId } : {}),
+                ...(row.galleryName ? { galleryName: row.galleryName } : {})
+              })
+            })
+            setPreciseRefPresets(Array.isArray(body?.items) ? body.items : [])
+            if (body?.item?.id) {
+              const url = `${API}/precise-ref-image?id=${encodeURIComponent(body.item.id)}`
+              setPreciseRefs((list) =>
+                list.map((item) => (item.id === row.id ? { ...item, presetId: body.item.id, previewUrl: url, dataUrl: undefined } : item))
+              )
+            }
+            pushToast(t('preciseRefSavedToast'), 'ok')
+          } catch (err) {
+            setError(routeError(err))
+            pushToast(routeError(err), 'bad')
+          }
+        }
+        const onDeletePreciseRefPreset = async (id) => {
+          try {
+            const body = await api('/precise-refs/delete', { method: 'POST', body: JSON.stringify({ id }) })
+            setPreciseRefPresets(Array.isArray(body?.items) ? body.items : [])
+          } catch (err) {
+            setError(routeError(err))
+          }
+        }
+        const onPickAspectRatio = async (w, hh) => {
+          setForm((prev) => (prev ? { ...prev, width: w, height: hh } : prev))
+          setCallSize(null)
+          try {
+            await api('/config', { method: 'POST', body: JSON.stringify({ width: w, height: hh }) })
+            setBaseline((prev) => (prev ? { ...prev, width: w, height: hh } : prev))
+            setStatus((prev) => (prev ? { ...prev, width: w, height: hh } : prev))
+          } catch (err) {
+            setError(routeError(err))
+          }
+        }
+        const addCharacterAsPreciseRef = (character) => {
+          if (!character || !character.hasCover) return
+          const url = `${API}/character-image?id=${encodeURIComponent(character.id)}&v=${encodeURIComponent(character.coverVersion ?? '')}`
+          setPreciseRefs((list) => {
+            if (list.some((r) => r.characterId === character.id)) return list
+            if (list.length >= 6) return list
+            return [
+              ...list,
+              {
+                id: `pr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                previewUrl: url,
+                characterId: character.id,
+                label: character.name,
+                type: 'character',
+                strength: 1,
+                fidelity: 1,
+                preferSameOutfit: false
+              }
+            ]
+          })
+          setSideNav('create')
+          pushToast(`${t('preciseRefAddedToast')}：${character.name}`, 'ok')
+        }
         /** The active preset entry of one kind, or null. */
         const presetItemOf = (data, kind) => {
           const view = data?.kinds?.[kind]
@@ -5193,6 +5518,7 @@ window.__ModuleLoader__.load({
           loadLlm()
           loadChars()
           loadMarket()
+          loadPreciseRefPresets()
         }, [side])
         React.useEffect(() => {
           if (!side || sideNav !== 'settings') return
@@ -5548,16 +5874,23 @@ window.__ModuleLoader__.load({
           if (override !== undefined) out.artistOverride = override
           const seed = Number(seedText)
           if (seedText.trim() !== '' && Number.isInteger(seed) && seed > 0) out.seed = seed
-          // 氛围转移: names already inside the source directory (uploadVibes ran
-          // before the request). A reference list is only sent when non-empty, so
-          // an untouched panel produces byte-identical requests to before.
-          const names = vibeNames()
-          if (names.length > 0) {
-            out.vibes = names.map((file) => ({ file, strength: vibeStrength, info: vibeInfo }))
+          // 氛围转移: supports both uploaded image filenames and pre-encoded `.naiv4vibe` tensors.
+          const resolvedVibes = vibes
+            .map((row, idx) => {
+              if (row.encodedBase64) {
+                return { base64: row.encodedBase64, file: row.name || 'vibe.naiv4vibe', strength: vibeStrength, info: row.info ?? vibeInfo }
+              }
+              const file = uploadedVibes.current?.[idx] || row.uploaded || ''
+              return file ? { file, strength: vibeStrength, info: vibeInfo } : null
+            })
+            .filter(Boolean)
+          if (resolvedVibes.length > 0) {
+            out.vibes = resolvedVibes
           }
           if (preciseRefs.length > 0) {
             out.preciseRefs = preciseRefs.map((row) => ({
               ...(row.dataUrl ? { dataUrl: row.dataUrl } : {}),
+              ...(row.presetId ? { presetId: row.presetId } : {}),
               ...(row.characterId ? { characterId: row.characterId } : {}),
               ...(row.galleryName ? { galleryName: row.galleryName } : {}),
               label: row.label ?? '',
@@ -5683,13 +6016,49 @@ window.__ModuleLoader__.load({
           }
         }
         // ---------------------------------------------------------- 氛围转移 --
-        /** Take one vibe reference from a picked/dropped/pasted file. */
+        /** Take one vibe reference from an image file or a pre-encoded `.naiv4vibe` JSON file. */
         const takeVibe = async (file) => {
           if (vibes.length >= 3) {
             setError(t('vibeLimit'))
             return
           }
           try {
+            if (/\.naiv4vibe$/i.test(file.name) || file.type === 'application/json') {
+              const parsed = JSON.parse(await file.text())
+              const encodings = parsed?.encodings && typeof parsed.encodings === 'object' ? parsed.encodings : null
+              let chosen = null
+              if (encodings) {
+                const buckets = Object.values(encodings).filter((b) => b && typeof b === 'object')
+                for (const bucket of buckets) {
+                  const first = Object.values(bucket).find((v) => v && typeof v.encoding === 'string' && v.encoding !== '')
+                  if (first) {
+                    chosen = first
+                    break
+                  }
+                }
+              }
+              if (!chosen) throw new Error('无效的 .naiv4vibe 文件（未找到预编码向量）')
+              const preview = typeof parsed.image === 'string' && parsed.image !== ''
+                ? (parsed.image.startsWith('data:') ? parsed.image : `data:image/png;base64,${parsed.image}`)
+                : ''
+              setVibes((list) =>
+                list.length >= 3
+                  ? list
+                  : [
+                      ...list,
+                      {
+                        key: `v${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+                        name: String(parsed.name || file.name),
+                        dataUrl: preview,
+                        encodedBase64: chosen.encoding,
+                        info: Number(chosen?.params?.information_extracted) || 0.6,
+                        uploaded: ''
+                      }
+                    ]
+              )
+              pushToast(t('vibeFileLoaded'), 'ok')
+              return
+            }
             const read = await readImageFile(file)
             setVibes((list) =>
               list.length >= 3
@@ -5703,23 +6072,18 @@ window.__ModuleLoader__.load({
         const dropVibe = (key) =>
           setVibes((list) => {
             const next = list.filter((row) => row.key !== key)
-            uploadedVibes.current = next.map((row) => row.uploaded).filter(Boolean)
+            uploadedVibes.current = next.map((row) => row.uploaded || '')
             return next
           })
-        /**
-         * The vibe references as the Host wants them: names inside the source
-         * directory.
-         *
-         * The panel holds data URLs because it needs the preview; the Host reads
-         * files, not bytes, so each reference is uploaded once through the same
-         * `source-upload` route the img2img tab uses and its name is returned.
-         * That keeps the sandbox boundary intact — nothing outside the source
-         * directory can ever be read.
-         */
         const uploadVibes = async () => {
           const out = []
           const next = []
           for (const row of vibes) {
+            if (row.encodedBase64) {
+              out.push('')
+              next.push(row)
+              continue
+            }
             if (row.uploaded !== '') {
               out.push(row.uploaded)
               next.push(row)
@@ -7459,6 +7823,100 @@ window.__ModuleLoader__.load({
             ? marketPool.filter((entry) => `${entry.key} ${entry.value}`.toLowerCase().includes(marketQ)).slice(0, 200)
             : marketPool.filter((entry) => marketLevels.every((level) => level.chosen === '' || entry.path[level.depth] === level.chosen)).slice(0, 300)
 
+          const activeModel = String(form?.model ?? status?.model ?? '')
+          const isV5Model = /^nai-diffusion-5/.test(activeModel)
+          const isV45Model = /^nai-diffusion-4-5/.test(activeModel)
+          const samplingSummary = `${activeModel.replace(/^nai-diffusion-/, '')} · ${form.width}×${form.height} · ${form.steps} · cfg ${form.scale} · ${String(form.sampler ?? '').replace(/^k_/, '')}${Number(form.cfgRescale) > 0 ? ` · rescale ${form.cfgRescale}` : ''}${form.variety === true ? ' · variety' : ''}${status?.transparentBackground === true && isV5Model ? ` · ${t('sideTransparent')}` : ''}`
+          const samplingDock = h(
+            'section',
+            { className: 'nai-s-sampling-dock' },
+            h(
+              'div',
+              {
+                className: 'nai-s-sampling-dock-head',
+                role: 'button',
+                tabIndex: 0,
+                'aria-expanded': samplingOpen ? 'true' : 'false',
+                onClick: () => setSamplingOpen((open) => !open),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    setSamplingOpen((open) => !open)
+                  }
+                }
+              },
+              h('span', { className: 'nai-s-sampling-dock-title' }, samplingOpen ? '▾' : '▸', ' ', t('sideSampling')),
+              h('span', { className: 'nai-s-sampling-dock-meta nai-s-mono', title: samplingSummary }, samplingSummary),
+              h('span', { className: 'nai-s-btn', 'data-kind': 'ghost', 'data-size': 's' }, samplingOpen ? t('samplingLess') : t('samplingMore'))
+            ),
+            h(AspectRatioPicker, {
+              width: form.width,
+              height: form.height,
+              compact: !samplingOpen,
+              onPick: onPickAspectRatio,
+              t
+            }),
+            samplingOpen
+              ? h(
+                  'div',
+                  { className: 'nai-s-sampling-dock-body' },
+                  modelPicker(),
+                  h(
+                    'div',
+                    { className: 'nai-s-grid' },
+                    field('width', t('width'), { type: 'number', step: 64, mono: true }),
+                    field('height', t('height'), { type: 'number', step: 64, mono: true }),
+                    field('steps', t('steps'), { type: 'number', min: 1, max: 50, mono: true }),
+                    field('scale', t('scale'), { type: 'number', step: 0.1, mono: true }),
+                    field('sampler', t('sampler'), { list: 'nai-s-samplers', mono: true }),
+                    h(
+                      'label',
+                      { className: 'nai-s-field' },
+                      h('span', { className: 'nai-s-label' }, t('ucPreset')),
+                      h('select', { className: 'nai-s-in', value: String(form.ucPreset ?? 3), onChange: set('ucPreset') }, ucNames.map((name, index) => h('option', { key: index, value: String(index) }, `${index} · ${name}`)))
+                    ),
+                    field('cfgRescale', 'CFG Rescale', { type: 'number', min: 0, max: 1, step: 0.01, mono: true }),
+                    h(
+                      'label',
+                      { className: 'nai-s-field' },
+                      h('span', { className: 'nai-s-label' }, t('sideNoiseSchedule')),
+                      h(
+                        'select',
+                        {
+                          className: 'nai-s-in',
+                          value: isV5Model ? 'karras' : String(form.noiseSchedule ?? 'karras'),
+                          disabled: isV5Model,
+                          title: isV5Model ? t('sideNoiseV5') : undefined,
+                          onChange: set('noiseSchedule')
+                        },
+                        ['karras', 'native', 'exponential', 'polyexponential'].map((name) => h('option', { key: name, value: name }, name))
+                      )
+                    )
+                  ),
+                  isV45Model
+                    ? switchRow('Variety+', t('sideVarietyHint'), form.variety === true, () => setForm((prev) => ({ ...prev, variety: prev.variety !== true })), false)
+                    : null,
+                  isV5Model
+                    ? switchRow(t('sideTransparent'), t('sideTransparentHint'), status?.transparentBackground === true, onToggleTransparent, busy === 'transparent')
+                    : h('p', { className: 'nai-s-hint' }, t('sideTransparentV5')),
+                  /^nai-diffusion-3|^nai-diffusion-furry-3/.test(activeModel)
+                    ? h(
+                        'label',
+                        { className: 'nai-s-field' },
+                        h('span', { className: 'nai-s-label' }, 'SMEA'),
+                        h(
+                          'select',
+                          { className: 'nai-s-in', value: String(form.smea ?? 'off'), onChange: set('smea') },
+                          [['off', t('sideOff')], ['smea', 'SMEA'], ['smea_dyn', 'SMEA DYN']].map(([value, text]) => h('option', { key: value, value }, text))
+                        ),
+                        h('span', { className: 'nai-s-hint' }, t('sideSmeaHint'))
+                      )
+                    : null,
+                  heavy ? h('p', { className: 'nai-s-hint', style: { color: 'var(--warn)' } }, t('heaviest')) : null
+                )
+              : null
+          )
+
           const createPane = h(
             'div',
             { className: 'nai-s-pane', hidden: sideNav !== 'create' },
@@ -7469,6 +7927,7 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'nai-s-split-left' },
                 styleArea('create'),
+                samplingDock,
 
             // 写提示词: natural language (+ reference image, references, characters) → caption.
             h(
@@ -7613,12 +8072,6 @@ window.__ModuleLoader__.load({
                         )
                       )
                     )
-                  : null,
-                hasBooks
-                  ? btn(t('sidePickRefs'), () => {
-                      setLibView('books')
-                      setSideNav('library')
-                    }, { kind: 'ghost', size: 's' })
                   : null,
                 refImage !== null ? btn(t('sideRefToI2i'), refToImg2Img, { kind: 'ghost', size: 's', disabled: busy === 'upload' }) : null,
                 // Per-write switches: the stored settings are the defaults, but a
@@ -7910,115 +8363,140 @@ window.__ModuleLoader__.load({
                     })
                   )
                 : null,
-              // ------------------------------------------------- 氛围转移 --
-              // Sits directly above the composer so the reference is visible next
-              // to the prompt it modifies, and collapses to one line while empty
-              // so the panel stays quiet for plain text-to-image work.
-              h(
-                'div',
-                {
-                  className: 'nai-s-vibe',
-                  'data-on': vibes.length > 0 ? '1' : '0',
-                  'data-drop': vibeDrop ? '1' : undefined,
-                  onDragOver: (event) => {
-                    if ([...(event.dataTransfer?.items ?? [])].some((item) => item.kind === 'file')) {
-                      event.preventDefault()
-                      event.stopPropagation()
-                      setVibeDrop(true)
-                    }
-                  },
-                  onDragLeave: (event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget)) setVibeDrop(false)
-                  },
-                  onDrop: (event) => {
-                    setVibeDrop(false)
-                    const file = imageFromTransfer(event.dataTransfer)
-                    if (file) {
-                      event.preventDefault()
-                      event.stopPropagation()
-                      takeVibe(file)
-                    }
-                  },
-                  onPaste: (event) => {
-                    const file = imageFromTransfer(event.clipboardData)
-                    if (file) {
-                      event.preventDefault()
-                      takeVibe(file)
-                    }
-                  }
-                },
-                h(
-                  'div',
-                  { className: 'nai-s-vibe-head' },
-                  h('span', { className: 'nai-s-vibe-title' }, t('vibeTitle')),
-                  h('span', { className: 'nai-s-sp' }),
-                  vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, `${vibes.length}/3`) : null,
-                  btn(t('vibeAdd'), () => vibeFileInput.current?.click(), {
-                    kind: 'ghost',
-                    size: 's',
-                    title: t('vibeHint'),
-                    disabled: vibes.length >= 3
-                  })
-                ),
-                vibes.length === 0
-                  ? h('span', { className: 'nai-s-hint' }, t('vibeEmpty'))
-                  : h(
+              // --------------------------------- 视觉参考区（按模型自适应） --
+              // V5: promotes Precise Reference (V5's native Character/Style/Outfit ref)
+              // directly above the Render bar since Vibe Transfer is V4/V4.5-only.
+              // V4.5: shows Vibe Transfer (.naiv4vibe reuse supported) + Precise Reference.
+              isV5Model
+                ? h(
+                    'div',
+                    { className: 'nai-s-pref-box' },
+                    h(
                       'div',
-                      { className: 'nai-s-vibe-list' },
-                      vibes.map((row) =>
-                        h(
-                          'span',
-                          { key: row.key, className: 'nai-s-tok', title: row.name },
-                          h('img', { src: row.dataUrl, alt: '' }),
-                          h('button', { type: 'button', 'aria-label': t('sideRemove'), onClick: () => dropVibe(row.key) }, '×')
-                        )
-                      )
+                      { className: 'nai-s-vibe-head' },
+                      h('span', { className: 'nai-s-vibe-title' }, t('preciseRefTitle')),
+                      h('span', { className: 'nai-s-sp' }),
+                      h('span', { className: 'nai-s-hint nai-s-mono' }, preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'))
                     ),
-                vibes.length > 0
-                  ? h(
+                    h(PreciseRefCard, {
+                      model: activeModel,
+                      refs: preciseRefs,
+                      onChange: setPreciseRefs,
+                      characters: charList,
+                      shots,
+                      savedPresets: preciseRefPresets,
+                      onSavePreset: onSavePreciseRefPreset,
+                      onDeletePreset: onDeletePreciseRefPreset,
+                      compact: true,
+                      t
+                    }),
+                    h('span', { className: 'nai-s-hint' }, t('vibeV5Note'))
+                  )
+                : h(
+                    'div',
+                    {
+                      className: 'nai-s-vibe',
+                      'data-on': vibes.length > 0 ? '1' : '0',
+                      'data-drop': vibeDrop ? '1' : undefined,
+                      onDragOver: (event) => {
+                        if ([...(event.dataTransfer?.items ?? [])].some((item) => item.kind === 'file')) {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          setVibeDrop(true)
+                        }
+                      },
+                      onDragLeave: (event) => {
+                        if (!event.currentTarget.contains(event.relatedTarget)) setVibeDrop(false)
+                      },
+                      onDrop: (event) => {
+                        setVibeDrop(false)
+                        const file = [...(event.dataTransfer?.files ?? [])].find((f) => /^image\//.test(f.type) || /\.naiv4vibe$/i.test(f.name)) ?? null
+                        if (file) {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          takeVibe(file)
+                        }
+                      },
+                      onPaste: (event) => {
+                        const file = imageFromTransfer(event.clipboardData)
+                        if (file) {
+                          event.preventDefault()
+                          takeVibe(file)
+                        }
+                      }
+                    },
+                    h(
                       'div',
-                      { className: 'nai-s-vibe-knobs' },
-                      h(
-                        'label',
-                        { className: 'nai-s-vibe-knob', title: t('vibeStrengthHint') },
-                        h('span', null, `${t('vibeStrength')} ${vibeStrength.toFixed(2)}`),
-                        h('input', {
-                          type: 'range',
-                          min: 0,
-                          max: 1,
-                          step: 0.05,
-                          value: vibeStrength,
-                          onChange: (event) => setVibeStrength(Number(event.target.value))
-                        })
-                      ),
-                      h(
-                        'label',
-                        { className: 'nai-s-vibe-knob', title: t('vibeInfoHint') },
-                        h('span', null, `${t('vibeInfo')} ${vibeInfo.toFixed(2)}`),
-                        h('input', {
-                          type: 'range',
-                          min: 0,
-                          max: 1,
-                          step: 0.05,
-                          value: vibeInfo,
-                          onChange: (event) => setVibeInfo(Number(event.target.value))
-                        })
-                      )
-                    )
-                  : null,
-                vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, t('vibeNote')) : null,
-                h('input', {
-                  ref: vibeFileInput,
-                  type: 'file',
-                  accept: 'image/png,image/jpeg,image/webp',
-                  style: { display: 'none' },
-                  onChange: (event) => {
-                    const file = event.target.files?.[0]
-                    event.target.value = ''
-                    if (file) takeVibe(file)
-                  }
-                })
-              ),
+                      { className: 'nai-s-vibe-head' },
+                      h('span', { className: 'nai-s-vibe-title' }, t('vibeTitle')),
+                      h('span', { className: 'nai-s-sp' }),
+                      vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, `${vibes.length}/3`) : null,
+                      btn(t('vibeAdd'), () => vibeFileInput.current?.click(), {
+                        kind: 'ghost',
+                        size: 's',
+                        title: `${t('vibeHint')} · ${t('vibeImportFile')}`,
+                        disabled: vibes.length >= 3
+                      })
+                    ),
+                    vibes.length === 0
+                      ? h('span', { className: 'nai-s-hint' }, t('vibeEmpty'))
+                      : h(
+                          'div',
+                          { className: 'nai-s-vibe-list' },
+                          vibes.map((row) =>
+                            h(
+                              'span',
+                              { key: row.key, className: 'nai-s-tok', title: row.encodedBase64 ? `${row.name} (.naiv4vibe)` : row.name },
+                              row.dataUrl ? h('img', { src: row.dataUrl, alt: '' }) : h('span', { className: 'nai-s-mono', style: { padding: '0 4px', fontSize: 10 } }, 'VIBE'),
+                              h('button', { type: 'button', 'aria-label': t('sideRemove'), onClick: () => dropVibe(row.key) }, '×')
+                            )
+                          )
+                        ),
+                    vibes.length > 0
+                      ? h(
+                          'div',
+                          { className: 'nai-s-vibe-knobs' },
+                          h(
+                            'label',
+                            { className: 'nai-s-vibe-knob', title: t('vibeStrengthHint') },
+                            h('span', null, `${t('vibeStrength')} ${vibeStrength.toFixed(2)}`),
+                            h('input', {
+                              type: 'range',
+                              min: 0,
+                              max: 1,
+                              step: 0.05,
+                              value: vibeStrength,
+                              onChange: (event) => setVibeStrength(Number(event.target.value))
+                            })
+                          ),
+                          h(
+                            'label',
+                            { className: 'nai-s-vibe-knob', title: t('vibeInfoHint') },
+                            h('span', null, `${t('vibeInfo')} ${vibeInfo.toFixed(2)}`),
+                            h('input', {
+                              type: 'range',
+                              min: 0,
+                              max: 1,
+                              step: 0.05,
+                              value: vibeInfo,
+                              onChange: (event) => setVibeInfo(Number(event.target.value))
+                            })
+                          )
+                        )
+                      : null,
+                    vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, t('vibeNote')) : null,
+                    h('input', {
+                      ref: vibeFileInput,
+                      type: 'file',
+                      accept: 'image/png,image/jpeg,image/webp,.naiv4vibe,application/json',
+                      style: { display: 'none' },
+                      onChange: (event) => {
+                        const file = event.target.files?.[0]
+                        event.target.value = ''
+                        if (file) takeVibe(file)
+                      }
+                    })
+                  ),
               h(
                 'div',
                 { className: 'nai-s-composer-bar', style: { borderTop: 0, flexWrap: 'wrap' } },
@@ -8069,19 +8547,24 @@ window.__ModuleLoader__.load({
                 ? h('span', { className: 'nai-s-pill', 'data-tone': 'warn' }, `${t('preciseRefPill')} ×${preciseRefs.length} (+${preciseRefs.length * 5} Anlas)`)
                 : null
             ),
-            panelCard(
-              t('preciseRefTitle'),
-              preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'),
-              false,
-              h(PreciseRefCard, {
-                model: form?.model ?? status?.model ?? '',
-                refs: preciseRefs,
-                onChange: setPreciseRefs,
-                characters: charList,
-                shots,
-                t
-              })
-            ),
+            isV45Model
+              ? panelCard(
+                  t('preciseRefTitle'),
+                  preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'),
+                  false,
+                  h(PreciseRefCard, {
+                    model: activeModel,
+                    refs: preciseRefs,
+                    onChange: setPreciseRefs,
+                    characters: charList,
+                    shots,
+                    savedPresets: preciseRefPresets,
+                    onSavePreset: onSavePreciseRefPreset,
+                    onDeletePreset: onDeletePreciseRefPreset,
+                    t
+                  })
+                )
+              : null,
             panelCard(
               t('sideMarket'),
               marketMode === 'danbooru'
@@ -8292,79 +8775,6 @@ window.__ModuleLoader__.load({
                   t
                 }),
                 panelCard(
-                  t('sideSampling'),
-                  `${String(form.model ?? '').replace(/^nai-diffusion-/, '')} · ${form.width}×${form.height} · ${form.steps} · cfg ${form.scale} · ${String(form.sampler ?? '').replace(/^k_/, '')}${Number(form.cfgRescale) > 0 ? ` · rescale ${form.cfgRescale}` : ''}${form.variety === true ? ' · variety' : ''}${status?.transparentBackground === true && /^nai-diffusion-5/.test(String(status?.model)) ? ` · ${t('sideTransparent')}` : ''}`,
-                  false,
-                  modelPicker(),
-                  h(
-                    'div',
-                    { className: 'nai-s-seg', role: 'group' },
-                    [
-                      ['p', t('sidePortrait'), 832, 1216],
-                      ['l', t('sideLandscape'), 1216, 832],
-                      ['s', t('sideSquare'), 1024, 1024]
-                    ].map(([key, text, w, hh]) =>
-                      h(
-                        'button',
-                        { key, type: 'button', 'aria-pressed': Number(form.width) === w && Number(form.height) === hh ? 'true' : 'false', onClick: () => setForm((prev) => ({ ...prev, width: w, height: hh })) },
-                        `${text} ${w}×${hh}`
-                      )
-                    )
-                  ),
-                  h(
-                    'div',
-                    { className: 'nai-s-grid' },
-                    field('width', t('width'), { type: 'number', step: 64, mono: true }),
-                    field('height', t('height'), { type: 'number', step: 64, mono: true }),
-                    field('steps', t('steps'), { type: 'number', min: 1, max: 50, mono: true }),
-                    field('scale', t('scale'), { type: 'number', step: 0.1, mono: true }),
-                    field('sampler', t('sampler'), { list: 'nai-s-samplers', mono: true }),
-                    h(
-                      'label',
-                      { className: 'nai-s-field' },
-                      h('span', { className: 'nai-s-label' }, t('ucPreset')),
-                      h('select', { className: 'nai-s-in', value: String(form.ucPreset ?? 3), onChange: set('ucPreset') }, ucNames.map((name, index) => h('option', { key: index, value: String(index) }, `${index} · ${name}`)))
-                    ),
-                    field('cfgRescale', 'CFG Rescale', { type: 'number', min: 0, max: 1, step: 0.01, mono: true }),
-                    h(
-                      'label',
-                      { className: 'nai-s-field' },
-                      h('span', { className: 'nai-s-label' }, t('sideNoiseSchedule')),
-                      h(
-                        'select',
-                        {
-                          className: 'nai-s-in',
-                          value: /^nai-diffusion-5/.test(String(form.model)) ? 'karras' : String(form.noiseSchedule ?? 'karras'),
-                          disabled: /^nai-diffusion-5/.test(String(form.model)),
-                          title: /^nai-diffusion-5/.test(String(form.model)) ? t('sideNoiseV5') : undefined,
-                          onChange: set('noiseSchedule')
-                        },
-                        ['karras', 'native', 'exponential', 'polyexponential'].map((name) => h('option', { key: name, value: name }, name))
-                      )
-                    )
-                  ),
-                  /^nai-diffusion-4-5/.test(String(form.model))
-                    ? switchRow('Variety+', t('sideVarietyHint'), form.variety === true, () => setForm((prev) => ({ ...prev, variety: prev.variety !== true })), false)
-                    : null,
-                  /^nai-diffusion-5/.test(String(form.model))
-                    ? switchRow(t('sideTransparent'), t('sideTransparentHint'), status?.transparentBackground === true, onToggleTransparent, busy === 'transparent')
-                    : h('p', { className: 'nai-s-hint' }, t('sideTransparentV5')),
-                  /^nai-diffusion-3|^nai-diffusion-furry-3/.test(String(form.model))
-                    ? h(
-                        'label',
-                        { className: 'nai-s-field' },
-                        h('span', { className: 'nai-s-label' }, 'SMEA'),
-                        h(
-                          'select',
-                          { className: 'nai-s-in', value: String(form.smea ?? 'off'), onChange: set('smea') },
-                          [['off', t('sideOff')], ['smea', 'SMEA'], ['smea_dyn', 'SMEA DYN']].map(([value, text]) => h('option', { key: value, value }, text))
-                        ),
-                        h('span', { className: 'nai-s-hint' }, t('sideSmeaHint'))
-                      )
-                    : null,
-                  heavy ? h('p', { className: 'nai-s-hint', style: { color: 'var(--warn)' } }, t('heaviest')) : null
-                ),
-                panelCard(
                   t('sideExtras'),
                   [status?.header ? `+ ${status.header}` : t('sideNoHeader'), `${t('quality')} ${onOff(status?.qualityToggle === true)}`, `UC ${String(status?.negativePrompt ?? '').length}`].join(' · '),
                   false,
@@ -8395,6 +8805,25 @@ window.__ModuleLoader__.load({
             editTool === 'director'
               ? null
               : h('label', { className: 'nai-s-field' }, h('span', { className: 'nai-s-label' }, t('sideSharedPrompt')), promptBox(3)),
+            editTool !== 'director' && (isV5Model || isV45Model)
+              ? panelCard(
+                  t('preciseRefSharedTitle'),
+                  preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'),
+                  preciseRefs.length > 0,
+                  h(PreciseRefCard, {
+                    model: activeModel,
+                    refs: preciseRefs,
+                    onChange: setPreciseRefs,
+                    characters: charList,
+                    shots,
+                    savedPresets: preciseRefPresets,
+                    onSavePreset: onSavePreciseRefPreset,
+                    onDeletePreset: onDeletePreciseRefPreset,
+                    compact: true,
+                    t
+                  })
+                )
+              : null,
             editTool !== 'director' && sentChars > 0 ? h('p', { className: 'nai-s-hint' }, `${t('sideEditWithChars')} ${sentChars}`) : null,
             // image-to-image
             h(
@@ -9231,6 +9660,13 @@ window.__ModuleLoader__.load({
                             title: t('sideCharPickHint')
                           }),
                           h('span', { className: 'nai-s-sp' }),
+                          row.hasCover
+                            ? btn(t('preciseRefCharBtn'), () => addCharacterAsPreciseRef(row), {
+                                kind: 'ghost',
+                                size: 's',
+                                pressed: preciseRefs.some((r) => r.characterId === row.id) ? 'true' : 'false'
+                              })
+                            : null,
                           btn(busy === `charprev:${row.id}` ? `${t('sideCharRefRunning')} ${elapsed}s` : t('sideCharRefGen'), () => onCharPreview(row.id, { useArtist: true }), {
                             kind: 'ghost',
                             size: 's',
@@ -10252,7 +10688,7 @@ window.__ModuleLoader__.load({
 
     }
     __modules["./styles/side.css"] = function(_require, _exports, module) {
-      module.exports = ".nai-s{--ink:var(--dsw-alias-label-primary,#0f1115);--ink2:var(--dsw-alias-label-secondary,#61666b);--ink3:var(--dsw-alias-label-tertiary,#81858c);--ink4:var(--dsw-alias-label-caption,#adb2b8);--line:var(--dsw-alias-border-l2,rgba(0,0,0,.1));--line-soft:var(--dsw-alias-border-l1,rgba(0,0,0,.04));--line-strong:var(--dsw-alias-border-l4,rgba(0,0,0,.16));--paper:var(--dsw-alias-bg-layer-1,#fff);--wash:var(--dsw-alias-bg-module-platform,#f5f6f7);--hover:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));--press:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));--primary:var(--dsw-alias-brand-primary,#0f1115);--on-primary:var(--dsw-alias-label-primary-foreground,#fff);--ok:#1f9d55;--warn:#c27c0e;--bad:#d93025;--r-sm:var(--dsw-radius-sm,8px);--r-md:var(--dsw-radius-md,12px);--mono:var(--dsw-font-markdown-code-font-family,\"SF Mono\",Consolas,monospace);--focus:0 0 0 2px var(--paper),0 0 0 4px var(--ink3);display:flex;flex-direction:column;height:100%;min-height:0;font-size:13px;line-height:1.5;color:var(--ink);background:var(--paper)}\n.nai-s *{box-sizing:border-box}\n.nai-s [hidden]{display:none!important}\n.nai-s-head{flex:none;border-bottom:1px solid var(--line-soft)}\n.nai-s-status{display:flex;align-items:center;gap:8px;width:100%;padding:10px 14px 4px;border:0;background:none;color:var(--ink2);font:inherit;font-size:11.5px;letter-spacing:.01em;text-align:left;cursor:pointer}\n.nai-s-status:hover .nai-s-status-txt{color:var(--ink)}\n.nai-s-status:focus-visible{outline:none;box-shadow:var(--focus);border-radius:var(--r-sm)}\n.nai-s-status-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-mono{font-family:var(--mono);font-size:11.5px;letter-spacing:-.01em}\n.nai-s-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--ink4)}\n.nai-s-dot[data-ok=\"1\"]{background:var(--ok)}\n.nai-s-dot[data-ok=\"0\"]{background:var(--bad)}\n.nai-s-dot[data-ok=\"w\"]{background:var(--warn)}\n.nai-s-nav{display:flex;gap:2px;padding:4px 10px 0}\n.nai-s-tab{position:relative;flex:1;padding:9px 4px 10px;border:0;background:none;color:var(--ink3);font:inherit;font-size:13px;cursor:pointer;border-radius:var(--r-sm) var(--r-sm) 0 0}\n.nai-s-tab:hover{color:var(--ink)}\n.nai-s-tab[aria-selected=\"true\"]{color:var(--ink);font-weight:600}\n.nai-s-tab[aria-selected=\"true\"]::after{content:\"\";position:absolute;left:22%;right:22%;bottom:-1px;height:2px;border-radius:2px;background:var(--ink)}\n.nai-s-tab:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-flash{display:flex;gap:8px;align-items:flex-start;margin:8px 14px 0;padding:8px 11px;border-radius:var(--r-md);font-size:12px;line-height:1.5;word-break:break-word}\n.nai-s-flash[data-tone=\"bad\"]{background:color-mix(in srgb,var(--bad) 9%,transparent);color:var(--bad)}\n.nai-s-flash[data-tone=\"ok\"]{background:color-mix(in srgb,var(--ok) 10%,transparent);color:var(--ok)}\n.nai-s-flash>span{flex:1}\n.nai-s-flash>button{flex:none;border:0;background:none;color:inherit;font:inherit;cursor:pointer;opacity:.7;padding:0 2px}\n.nai-s-body{flex:1;min-height:0;overflow-y:auto;padding:14px 14px 34px;scrollbar-gutter:stable}\n/* 插件页位置：自适应宽度。窄窗口等同于侧栏；宽窗口放宽容器并加列。 */\n.nai-s-page{height:100%;width:100%;max-width:clamp(720px,94vw,1120px);margin:0 auto;border-left:1px solid var(--line-soft);border-right:1px solid var(--line-soft);background:var(--paper)}\n.nai-s-page .nai-s-body{padding:16px 22px 44px}\n.nai-s-page .nai-s-row{gap:12px}\n.nai-s-page .nai-s-pane,.nai-s-page .nai-s-stack{gap:12px}\n@media (min-width:1100px){\n  .nai-s-page{max-width:1240px}\n  .nai-s-page .nai-s-grid{grid-template-columns:repeat(3,minmax(0,1fr))}\n  .nai-s-page .nai-s-body{padding:18px 26px 48px}\n  /* 宽屏下导航不拉成一整排巨大的页签，靠左紧凑排列。 */\n  .nai-s-page .nai-s-nav{justify-content:flex-start;padding-left:14px}\n  .nai-s-page .nai-s-tab{flex:0 0 auto;padding-left:16px;padding-right:16px}\n}\n@media (min-width:1440px){\n  .nai-s-page{max-width:1520px}\n  .nai-s-page .nai-s-grid{grid-template-columns:repeat(4,minmax(0,1fr))}\n  .nai-s-page .nai-s-body{padding:20px 30px 56px}\n}\n.nai-s-pane{display:flex;flex-direction:column;gap:12px}\n.nai-s-stack{display:flex;flex-direction:column;gap:12px}\n.nai-s-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-sp{flex:1}\n.nai-s-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px}\n.nai-s-grid>.nai-s-wide{grid-column:1/-1}\n.nai-s-field{display:flex;flex-direction:column;gap:4px;min-width:0}\n.nai-s-label{font-size:11px;font-weight:500;letter-spacing:.04em;color:var(--ink3)}\n.nai-s-hint{margin:0;font-size:11.5px;line-height:1.55;color:var(--ink3)}\n.nai-s-hint code,.nai-s-cmd{font-family:var(--mono);font-size:11.5px}\n.nai-s-cmd{display:block;padding:7px 9px;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);user-select:all;word-break:break-all}\n.nai-s-path{font-family:var(--mono);font-size:11px;color:var(--ink3);word-break:break-all}\n.nai-s-in{width:100%;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font:inherit;font-size:13px;outline:none;transition:border-color .12s}\n.nai-s-in.nai-s-mono{font-family:var(--mono);font-size:12px}\ntextarea.nai-s-in{height:auto;padding:7px 9px;resize:vertical;line-height:1.5}\nselect.nai-s-in{padding-right:4px}\n.nai-s-in:hover{border-color:var(--line-strong)}\n.nai-s-in:focus{border-color:var(--ink3);box-shadow:0 0 0 3px color-mix(in srgb,var(--ink3) 16%,transparent)}\ninput[type=range].nai-s-range{width:100%;accent-color:var(--primary)}\n.nai-s-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:background .12s,border-color .12s,opacity .12s}\n.nai-s-btn:hover:not(:disabled){background:var(--hover);border-color:var(--line-strong)}\n.nai-s-btn:active:not(:disabled){background:var(--press)}\n.nai-s-btn:disabled{opacity:.45;cursor:default}\n.nai-s-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-btn[data-kind=\"primary\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--primary) 28%,transparent)}\n.nai-s-btn[data-kind=\"primary\"]:hover:not(:disabled){background:var(--primary);opacity:.86}\n.nai-s-btn[data-kind=\"ghost\"]{border-color:transparent;background:none;color:var(--ink2)}\n.nai-s-btn[data-kind=\"ghost\"]:hover:not(:disabled){color:var(--ink)}\n.nai-s-btn[data-kind=\"danger\"]:hover:not(:disabled){color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}\n.nai-s-btn[data-size=\"s\"]{height:24px;padding:0 8px;font-size:12px}\n.nai-s-btn[aria-pressed=\"true\"]{background:var(--press);border-color:var(--line-strong)}\n.nai-s-seg{display:flex;padding:2px;border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-seg>button{flex:1;height:26px;border:0;border-radius:calc(var(--r-sm) - 2px);background:none;color:var(--ink3);font:inherit;font-size:12px;cursor:pointer}\n.nai-s-seg>button:hover{color:var(--ink)}\n.nai-s-seg>button[aria-pressed=\"true\"]{background:var(--paper);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 1px var(--line-soft)}\n.nai-s-seg>button:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-composer{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden;transition:border-color .12s}\n.nai-s-composer:focus-within{border-color:var(--ink3);box-shadow:0 0 0 3px var(--hover)}\n.nai-s-composer textarea{display:block;width:100%;min-height:96px;padding:10px 12px;border:0;outline:none;resize:vertical;background:none;color:var(--ink);font-family:var(--mono);font-size:12.5px;line-height:1.6}\n.nai-s-composer-bar{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-composer-bar .nai-s-in{width:auto;height:28px}\n.nai-s-receipt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3)}\n/* 读图参数：单独一栏展示，不占用「当前提示词」的输入框 */\n.nai-s-reader{border:1px solid var(--line);border-radius:var(--r-md);background:var(--wash);padding:10px 12px;display:flex;flex-direction:column;gap:8px}\n.nai-s-reader-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-reader-head>strong{font-size:12px;font-weight:600;color:var(--ink2)}\n.nai-s-reader-file{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3);max-width:60%}\n.nai-s-reader-meta{display:flex;flex-wrap:wrap;gap:4px 6px}\n.nai-s-reader-field{display:flex;flex-direction:column;gap:3px}\n.nai-s-reader-field>span{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--ink3)}\n.nai-s-reader-val{max-height:96px;overflow:auto;margin:0;padding:7px 9px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font-family:var(--mono);font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word}\n.nai-s-reader-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nai-s-pills{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-pill{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:0;border-radius:11px;background:var(--wash);color:var(--ink2);font:inherit;font-size:11.5px}\n.nai-s-pill[data-tone=\"ok\"]{color:var(--ok);background:color-mix(in srgb,var(--ok) 10%,transparent)}\n.nai-s-pill[data-tone=\"warn\"]{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}\n.nai-s-pill[data-tone=\"bad\"]{color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent)}\nbutton.nai-s-pill{cursor:pointer}\nbutton.nai-s-pill:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-card{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent);transition:border-color .15s,box-shadow .15s}\n.nai-s-card:hover{border-color:var(--line-strong);box-shadow:0 2px 6px color-mix(in srgb,var(--ink) 7%,transparent)}\n.nai-s-card>summary{display:flex;align-items:baseline;gap:10px;padding:10px 12px;list-style:none;cursor:pointer;border-radius:var(--r-md)}\n.nai-s-card>summary::-webkit-details-marker{display:none}\n.nai-s-card>summary::before{content:\"\";flex:none;align-self:center;width:6px;height:6px;margin-right:-2px;border-right:1.5px solid var(--ink3);border-bottom:1.5px solid var(--ink3);transform:rotate(-45deg);transition:transform .15s}\n.nai-s-card[open]>summary::before{transform:rotate(45deg)}\n.nai-s-card>summary:hover{background:var(--hover)}\n.nai-s-card>summary:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-card-title{flex:none;font-size:13px;font-weight:600;letter-spacing:.01em}\n.nai-s-card-sum{flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3)}\n.nai-s-card-body{display:flex;flex-direction:column;gap:10px;padding:2px 12px 12px}\n.nai-s-switch{display:flex;align-items:flex-start;gap:10px}\n.nai-s-switch>div{flex:1;min-width:0}\n.nai-s-switch-name{font-size:13px}\n.nai-s-switch-btn{position:relative;flex:none;width:34px;height:20px;margin-top:1px;border:0;border-radius:10px;background:var(--line-strong);cursor:pointer;transition:background .15s}\n.nai-s-switch-btn::after{content:\"\";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}\n.nai-s-switch-btn[aria-checked=\"true\"]{background:var(--primary)}\n.nai-s-switch-btn[aria-checked=\"true\"]::after{transform:translateX(14px)}\n.nai-s-switch-btn:disabled{opacity:.5}\n.nai-s-switch-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-sect{display:flex;align-items:center;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line-soft);font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--ink3)}\n.nai-s-shot{position:relative;display:block;overflow:hidden;border-radius:var(--r-sm);border:1px solid var(--line-soft);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-shot img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-shot[data-hero=\"1\"]{height:min(46vh,520px)}\n.nai-s-shot[data-hero=\"1\"] img{object-fit:contain}\n.nai-s-shot-act{position:absolute;right:6px;bottom:6px;opacity:0;transition:opacity .12s}\n.nai-s-shot:hover .nai-s-shot-act,.nai-s-shot:focus-within .nai-s-shot-act{opacity:1}\n.nai-s-shot-act .nai-s-btn{height:24px;padding:0 9px;font-size:12px;background:color-mix(in srgb,var(--paper) 88%,transparent);backdrop-filter:blur(6px)}\n.nai-s-shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(82px,1fr));gap:6px}\n.nai-s-shots .nai-s-shot{aspect-ratio:2/3}\n.nai-s-empty{padding:30px 18px;border:1px dashed var(--line);border-radius:var(--r-md);background:color-mix(in srgb,var(--wash) 55%,transparent);color:var(--ink3);font-size:12px;line-height:1.6;text-align:center}\n.nai-s-pick{display:flex;gap:10px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:var(--r-md)}\n.nai-s-pick-thumb{flex:none;width:52px;height:72px;overflow:hidden;border-radius:6px;background:var(--wash)}\n.nai-s-pick-thumb img{width:100%;height:100%;object-fit:cover;display:block}\n.nai-s-pick-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}\n.nai-s-pick-name{font-size:12px;color:var(--ink2);word-break:break-all}\n.nai-s-canvas{position:relative;overflow:hidden;align-self:center;width:min(100%,calc(52vh * var(--ar,0.684)));border:1px solid var(--line);border-radius:var(--r-md);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-canvas canvas{display:block;width:100%;height:auto}\n.nai-s-canvas canvas+canvas{position:absolute;inset:0;height:100%;opacity:.45;cursor:crosshair;touch-action:none}\n.nai-s-artists{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;max-height:min(56vh,560px);overflow-y:auto;padding:1px}\n.nai-s-artist{display:flex;gap:8px;align-items:center;padding:5px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:none;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}\n.nai-s-artist:hover{background:var(--hover)}\n.nai-s-artist[aria-pressed=\"true\"]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}\n.nai-s-artist:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-artist img,.nai-s-artist-ph{flex:none;width:34px;height:48px;border-radius:4px;object-fit:cover;background:var(--wash)}\n.nai-s-artist-name{flex:1;min-width:0;line-height:1.35;word-break:break-word}\n.nai-s-current{display:flex;gap:10px;align-items:center;padding:8px;border-radius:var(--r-md);background:var(--wash)}\n.nai-s-current img{flex:none;width:44px;height:62px;border-radius:6px;object-fit:cover}\n.nai-s-chips{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-chip{display:inline-flex;align-items:baseline;gap:5px;height:26px;padding:0 10px;border:1px solid var(--line);border-radius:13px;background:none;color:var(--ink2);font:inherit;font-size:12px;cursor:pointer}\n.nai-s-chip:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-chip[aria-pressed=\"true\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}\n.nai-s-chip[data-missing=\"1\"]{border-style:dashed;color:var(--ink4)}\n.nai-s-chip:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-chip-n{font-family:var(--mono);font-size:10.5px;opacity:.75}\n.nai-s-hit{padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-md)}\n.nai-s-hit-head{display:flex;align-items:baseline;gap:8px}\n.nai-s-hit-title{flex:1;min-width:0;font-weight:600;word-break:break-word}\n.nai-s-hit-lib{flex:none;font-size:11px;color:var(--ink3)}\n.nai-s-hit-keys{margin-top:2px;font-size:11.5px;color:var(--ink3);word-break:break-word}\n.nai-s-hit pre{margin:8px 0 0;padding:8px 10px;max-height:9.5em;overflow:hidden;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}\n.nai-s-hit pre[data-open=\"1\"]{max-height:none}\n.nai-s-hit-acts{display:flex;gap:6px;margin-top:8px}\n.nai-s-keyrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:8px 0;border-top:1px solid var(--line-soft)}\n.nai-s-keyrow:first-child{border-top:0;padding-top:0}\n.nai-s-keyrow .nai-s-dot{grid-row:span 2}\n.nai-s-keyrow-acts{grid-row:span 2;display:flex;gap:4px}\n.nai-s-checks{display:flex;flex-direction:column;gap:3px;max-height:300px;overflow-y:auto;font-size:12px}\n.nai-s-check{display:flex;gap:7px;align-items:baseline}\n.nai-s-check>.nai-s-dot{align-self:center}\n.nai-s-check-name{flex:1;min-width:0}\n.nai-s-check-detail{display:block;color:var(--ink3);font-size:11px;word-break:break-all}\n.nai-s-savebar{flex:none;display:flex;align-items:center;gap:8px;padding:9px 14px;border-top:1px solid var(--line);background:var(--wash)}\n.nai-s-savebar>span{flex:1;font-size:12px;color:var(--ink2)}\n@container (max-width:300px){.nai-s-grid{grid-template-columns:minmax(0,1fr)}.nai-s-artists{grid-template-columns:minmax(0,1fr)}}\n.nai-s-write{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden;transition:border-color .12s}\n.nai-s-write:focus-within{border-color:var(--ink3);box-shadow:0 0 0 3px var(--hover)}\n.nai-s-write[data-drop=\"1\"]{border-color:var(--ink);border-style:dashed}\n/* 氛围转移 strip: one quiet line while empty, a card once a reference is in. */\n.nai-s-vibe{display:flex;flex-direction:column;gap:6px;margin:0 0 8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);transition:border-color .12s}\n.nai-s-vibe[data-drop=\"1\"]{border-color:var(--ink);border-style:dashed}\n.nai-s-vibe[data-on=\"1\"]{background:var(--wash)}\n.nai-s-vibe-head{display:flex;align-items:center;gap:8px}\n.nai-s-vibe-title{font-size:12px;font-weight:600;color:var(--ink2);letter-spacing:.02em}\n.nai-s-vibe-list{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-vibe-list>.nai-s-tok>img{width:22px;height:22px}\n.nai-s-vibe-knobs{display:flex;flex-wrap:wrap;gap:10px 16px}\n.nai-s-vibe-knob{display:flex;flex:1 1 140px;flex-direction:column;gap:3px;min-width:0;font-size:11.5px;color:var(--ink3)}\n.nai-s-vibe-knob>input[type=range]{width:100%;height:16px;margin:0;accent-color:var(--ink2)}\n.nai-s-write-head{display:flex;align-items:center;gap:8px;padding:8px 12px 0;font-size:12px;color:var(--ink3)}\n.nai-s-write textarea{display:block;width:100%;min-height:64px;padding:6px 12px 8px;border:0;outline:none;resize:vertical;background:none;color:var(--ink);font:inherit;font-size:13px;line-height:1.55}\n.nai-s-attach{display:flex;flex-wrap:wrap;gap:6px;padding:0 12px 8px}\n.nai-s-tok{display:inline-flex;align-items:center;gap:6px;max-width:100%;height:26px;padding:0 4px 0 6px;border:1px solid var(--line);border-radius:13px;background:var(--wash);color:var(--ink2);font-size:12px}\n.nai-s-tok>img{width:18px;height:18px;border-radius:4px;object-fit:cover}\n.nai-s-tok>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-tok>button{flex:none;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:none;color:var(--ink3);font:inherit;line-height:1;cursor:pointer}\n.nai-s-tok>button:hover{background:var(--press);color:var(--ink)}\n.nai-s-tok[data-kind=\"char\"]{border-color:color-mix(in srgb,var(--ink) 25%,transparent)}\n.nai-s-write-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 6px 6px 8px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-check-inline{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink2);cursor:pointer}\n.nai-s-check-inline input{accent-color:var(--primary);margin:0}\n.nai-s-cap{display:flex;flex-direction:column;gap:8px}\n.nai-s-cap-head{display:flex;align-items:center;gap:8px}\n.nai-s-cap-head>strong{font-size:12px;font-weight:600;color:var(--ink2)}\n.nai-s-cap-tools>select{flex:0 1 auto;width:auto;min-width:0;max-width:60%;height:24px;padding:0 6px;font-size:12px}\n.nai-s-cap-head>select{width:auto;max-width:52%;height:24px;font-size:12px}\n.nai-s-cap-pair{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:6px}\n.nai-s-cap-pair textarea{min-height:58px}\n.nai-s-cap-pair textarea.nai-s-neg{background:color-mix(in srgb,var(--bad) 3%,var(--paper))}\n.nai-s-charrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px}\n.nai-s-adder{width:auto;max-width:14em;height:26px;padding:0 8px;border-radius:999px;font-size:12px;color:var(--ink2);flex:0 1 auto}\n.nai-s-adder:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-chartag{display:inline-flex;align-items:center;overflow:hidden;border:1px solid var(--line);border-radius:999px;background:var(--paper);animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-chartag[data-open=\"1\"]{border-color:var(--ink);background:color-mix(in srgb,var(--ink) 7%,var(--paper))}\n.nai-s-chartag-main{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 2px 0 10px;border:0;background:none;color:inherit;font:inherit;font-size:12px;cursor:pointer;border-radius:999px 0 0 999px}\n.nai-s-chartag-main:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-chartag-name{max-width:9.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}\n.nai-s-chartag-pos{padding:0 5px;border-radius:6px;background:var(--wash);color:var(--ink3);font-family:var(--mono);font-size:10.5px;line-height:16px}\n.nai-s-chartag[data-open=\"1\"] .nai-s-chartag-pos{background:var(--paper);color:var(--ink2)}\n.nai-s-chartag-x{display:flex;align-items:center;justify-content:center;width:22px;height:26px;border:0;background:none;color:var(--ink3);font:inherit;font-size:13px;line-height:1;cursor:pointer;border-radius:0 999px 999px 0}\n.nai-s-chartag-x:hover{background:var(--press);color:var(--ink)}\n.nai-s-chartag-x:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-row-card{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 10px;padding:8px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-row-card>.nai-s-cap-pair{grid-column:2}\n.nai-s-row-top{grid-column:2;display:flex;align-items:center;gap:6px;min-width:0}\n.nai-s-row-top>input{flex:1;min-width:0;height:24px;font-size:12px}\n.nai-s-row-num{font-family:var(--mono);font-size:11px;color:var(--ink3)}\n.nai-s-grid5{grid-row:1/span 2;display:grid;grid-template-columns:repeat(5,12px);grid-auto-rows:12px;gap:2px;align-self:start;padding:3px;border-radius:6px;background:var(--wash);outline:none}\n.nai-s-grid5:focus-visible{box-shadow:var(--focus)}\n.nai-s-grid5>span{border-radius:2px;background:color-mix(in srgb,var(--ink) 9%,transparent);cursor:pointer}\n.nai-s-grid5>span:hover{background:color-mix(in srgb,var(--ink) 25%,transparent)}\n.nai-s-grid5>span[data-on=\"1\"]{background:var(--ink)}\n.nai-s-grid5[data-auto=\"1\"]>span[data-mid=\"1\"]{box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--ink) 30%,transparent)}\n.nai-s-grid5-cap{grid-row:3;justify-self:center;font-family:var(--mono);font-size:10px;color:var(--ink3)}\n.nai-s-market{display:flex;flex-direction:column;gap:8px}\n.nai-s-market-tabs{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-market-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:4px;max-height:260px;overflow-y:auto;padding:1px}\n.nai-s-tag{display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:5px 7px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--paper);color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0}\n.nai-s-tag:hover{background:var(--hover)}\n.nai-s-tag[aria-pressed=\"true\"]{border-color:var(--ink);background:color-mix(in srgb,var(--ink) 6%,var(--paper))}\n.nai-s-tag:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-tag>b{font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-tag>i{font-style:normal;font-family:var(--mono);font-size:10.5px;color:var(--ink3);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-seed{display:inline-flex;align-items:center;gap:2px}\n.nai-s-seed>input{width:96px;height:28px}\n.nai-s-chars{display:flex;flex-direction:column;gap:6px}\n.nai-s-cgroup{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}\n.nai-s-cgroup-head{display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--wash)}\n.nai-s-cgroup-head>strong{flex:1;min-width:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cgroup[data-off=\"1\"] .nai-s-char{opacity:.55}\n.nai-s-char{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-top:1px solid var(--line-soft)}\n.nai-s-char-head{display:flex;align-items:baseline;gap:8px}\n.nai-s-char-head>strong{flex:1;min-width:0;font-size:13px;word-break:break-word}\n.nai-s-char-keys{font-size:11.5px;color:var(--ink3);word-break:break-word}\n.nai-s-char-dna{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-family:var(--mono);font-size:11.5px;color:var(--ink2);word-break:break-word}\n.nai-s-char-acts{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-char[data-picked=\"1\"]{background:color-mix(in srgb,var(--ink) 4%,transparent)}\n.nai-s-editor{display:flex;flex-direction:column;gap:9px;padding:12px;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--paper);box-shadow:0 6px 22px rgba(0,0,0,.06)}\n.nai-s-editor-title{display:flex;align-items:center;gap:8px;font-weight:600}\n.nai-s-varrow{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,2fr) auto;gap:6px;align-items:start}\n.nai-s-drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:120px;padding:14px;border:1.5px dashed var(--line-strong);border-radius:var(--r-md);background:var(--wash);color:var(--ink3);font-size:12.5px;text-align:center;cursor:pointer}\n.nai-s-drop:hover,.nai-s-drop[data-drop=\"1\"]{border-color:var(--ink);color:var(--ink)}\n.nai-s-drop:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-drop>img{max-width:100%;max-height:220px;border-radius:8px;object-fit:contain}\n.nai-s-artedit{display:flex;flex-direction:column;gap:8px;padding:10px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-badge{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:9px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn);font-size:10.5px;font-weight:600}\n.nai-s-viewer{position:fixed;inset:0;width:100%;height:100dvh;z-index:2147483200;display:grid;place-items:center;padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));background:rgba(8,9,11,.52);backdrop-filter:blur(7px);color:#f3f4f6;--ink:#f3f4f6;--ink2:#d1d5db;--ink3:#9ca3af;--paper:rgba(32,33,36,.92);--wash:rgba(255,255,255,.06);--line:rgba(255,255,255,.16);--line-strong:rgba(255,255,255,.28);--hover:rgba(255,255,255,.08);--press:rgba(255,255,255,.14);opacity:0;transition:opacity .16s ease}\n.nai-s-viewer.is-open{opacity:1}\n.nai-s-viewer.is-closing{opacity:0;transition-duration:.12s}\n.nai-s-viewer-panel{display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;width:min(94vw,980px);height:min(88dvh,760px);max-height:100%;overflow:hidden;border-radius:16px;background:#111318;box-shadow:0 28px 80px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.08);transform:scale(.97) translateY(6px);transition:transform .2s cubic-bezier(.16,1,.3,1)}\n.nai-s-viewer.is-open .nai-s-viewer-panel{transform:none}\n.nai-s-viewer.is-closing .nai-s-viewer-panel{transform:scale(.98);transition-duration:.12s}\n.nai-s-viewer-head{display:flex;align-items:center;gap:12px;padding:10px 10px 10px 14px;border-bottom:1px solid rgba(255,255,255,.1)}\n.nai-s-viewer-headtext{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}\n.nai-s-viewer-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:600}\n.nai-s-viewer-detail{color:#9ca3af;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-viewer-close{flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px 0 10px;border:1px solid rgba(255,255,255,.24);border-radius:999px;background:rgba(255,255,255,.1);color:#fff;font:inherit;font-size:12.5px;cursor:pointer;transition:background .14s,border-color .14s,transform .1s}\n.nai-s-viewer-close:hover{background:rgba(255,255,255,.2);border-color:rgba(255,255,255,.4)}\n.nai-s-viewer-close:active{transform:scale(.96)}\n.nai-s-viewer-close:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-close-x{font-size:13px;line-height:1}\n.nai-s-viewer-stage{position:relative;display:flex;align-items:center;justify-content:center;min-height:0;padding:14px 52px;overflow:hidden;cursor:zoom-in;background:#0c0e12}\n.nai-s-viewer-stage[data-zoomed=\"1\"]{cursor:zoom-out}\n.nai-s-viewer-frame{width:100%;height:100%;display:flex;align-items:center;justify-content:center;transform-origin:center;transition:transform .22s cubic-bezier(.16,1,.3,1);will-change:transform}\n.nai-s-viewer-frame>img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;box-shadow:0 12px 40px rgba(0,0,0,.5);background:repeating-conic-gradient(#2a2b2f 0% 25%,#212226 0% 50%) 50%/16px 16px;-webkit-user-select:none;user-select:none;animation:nai-fade .24s ease both}\n.nai-s-viewer-nav{position:absolute;top:50%;transform:translateY(-50%);width:38px;height:56px;border:0;border-radius:9px;background:rgba(255,255,255,.08);color:#fff;font-size:26px;line-height:1;cursor:pointer;opacity:0;transition:opacity .16s,background .16s}\n.nai-s-viewer-stage:hover .nai-s-viewer-nav,.nai-s-viewer-nav:focus-visible{opacity:1}\n.nai-s-viewer-nav[data-dir=\"prev\"]{left:8px}\n.nai-s-viewer-nav[data-dir=\"next\"]{right:8px}\n.nai-s-viewer-nav:hover:not(:disabled){background:rgba(255,255,255,.18)}\n.nai-s-viewer-nav:disabled{opacity:0;cursor:default}\n.nai-s-viewer-nav:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-strip{display:flex;gap:6px;overflow-x:auto;padding:8px 12px;background:rgba(255,255,255,.03);border-top:1px solid rgba(255,255,255,.08);scrollbar-width:thin;scroll-behavior:smooth}\n.nai-s-viewer-cell{flex:none;width:42px;height:56px;padding:0;overflow:hidden;border:0;border-radius:6px;background:rgba(255,255,255,.06);cursor:pointer;opacity:.5;transition:opacity .15s,box-shadow .15s,transform .15s}\n.nai-s-viewer-cell>img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-viewer-cell:hover{opacity:.85}\n.nai-s-viewer-cell[aria-selected=\"true\"]{opacity:1;box-shadow:0 0 0 2px #fff;transform:translateY(-2px)}\n.nai-s-viewer-cell:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 12px;max-height:38dvh;overflow-y:auto;background:rgba(255,255,255,.04);border-top:1px solid rgba(255,255,255,.08)}\n.nai-s-viewer-acts{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-viewer-acts [hidden]{display:none!important}\n.nai-s-viewer .nai-s-btn{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);color:#f3f4f6;text-decoration:none}\n.nai-s-viewer .nai-s-btn:hover:not(:disabled){background:rgba(255,255,255,.16)}\n.nai-s-viewer .nai-s-btn[data-kind=\"danger\"]{color:#ffb4ae;border-color:rgba(255,120,110,.4)}\n@media (max-width:720px){.nai-s-viewer{padding:max(6px,env(safe-area-inset-top)) 6px max(6px,env(safe-area-inset-bottom))}.nai-s-viewer-panel{width:100%;height:min(96dvh,100%);border-radius:12px}.nai-s-viewer-acts{flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}.nai-s-viewer-stage{padding:8px 34px}.nai-s-viewer-nav{width:30px;height:44px;font-size:20px}.nai-s-viewer-head{padding:8px}.nai-s-viewer-close{padding:0 10px}}\n.nai-s-body{container-type:inline-size}\n.nai-s-flash-link{flex:none;border:0;background:none;color:inherit;font:inherit;font-size:12px;font-weight:600;text-decoration:underline;text-underline-offset:2px;cursor:pointer;opacity:1!important;padding:0 2px}\n.nai-s-failcard{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--bad) 35%,var(--line));border-radius:var(--r-md);background:color-mix(in srgb,var(--bad) 5%,var(--paper));animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-failcard-head{display:flex;align-items:center;gap:6px;color:var(--bad);font-size:12.5px}\n.nai-s-failcard-msg{margin:0;font-size:12.5px;line-height:1.55;color:var(--ink);white-space:pre-wrap;word-break:break-word}\n.nai-s-failcard-issues{margin:0;padding-left:18px;font-size:12px;color:var(--ink2)}\n.nai-s-failcard-raw>summary{cursor:pointer;font-size:12px;color:var(--ink2)}\n.nai-s-logjson{max-height:280px;margin:6px 0;padding:8px 10px;overflow:auto;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word}\n.nai-s-loglist{display:flex;flex-direction:column;max-height:min(52vh,460px);overflow-y:auto;border:1px solid var(--line-soft);border-radius:var(--r-sm)}\n.nai-s-logrow{border-bottom:1px solid var(--line-soft)}\n.nai-s-logrow:last-child{border-bottom:0}\n.nai-s-logrow-head{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px;align-items:baseline;width:100%;padding:6px 9px;border:0;background:none;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}\n.nai-s-logrow-head:hover{background:var(--hover)}\n.nai-s-logrow-head:focus-visible{outline:none;box-shadow:inset var(--focus)}\n.nai-s-logrow-time{color:var(--ink3);font-size:10.5px}\n.nai-s-logrow-event{padding:0 6px;border-radius:6px;background:var(--wash);color:var(--ink2);font-size:11px;white-space:nowrap}\n.nai-s-logrow-sum{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}\n.nai-s-logrow[data-level=\"warn\"] .nai-s-logrow-event{background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}\n.nai-s-logrow[data-level=\"error\"] .nai-s-logrow-event{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}\n.nai-s-logrow[data-open=\"1\"]{background:var(--wash)}\n.nai-s-logrow[data-open=\"1\"] .nai-s-logrow-sum{white-space:normal}\n.nai-s-logrow-body{padding:0 9px 8px}\n.nai-s-flash[data-tone=\"busy\"]{background:var(--wash);color:var(--ink2)}\n.nai-s-flash[data-tone=\"busy\"]>button{opacity:1;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink)}\n.nai-s-write-bar>select.nai-s-write-char{width:auto;max-width:42%;height:24px;padding:0 6px;font-size:12px}\n.nai-s-balance{display:flex;flex-direction:column;gap:5px;padding-top:4px;border-top:1px solid var(--line-soft)}\n.nai-s-balance-row{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px;align-items:center;font-size:12px}\n.nai-s-balance-row>.nai-s-mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink2)}\n.nai-s-balance-key{color:var(--ink2)}\n.nai-s-gal-tile{padding:0;font:inherit;color:inherit;cursor:pointer}\n.nai-s-gal-tile[aria-pressed=\"true\"]{box-shadow:0 0 0 2px var(--ink)}\n.nai-s-gal-tile:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-gal-check{position:absolute;top:5px;left:5px;display:flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;border:1px solid var(--line-strong);background:color-mix(in srgb,var(--paper) 85%,transparent);font-size:11px}\n.nai-s-gal-check[data-on=\"1\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}\n.nai-s-char-thumb{flex:none;display:block;width:40px;height:54px;padding:0;overflow:hidden;border:0;border-radius:6px;background:var(--wash);cursor:zoom-in;align-self:center;transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s}\n.nai-s-char-thumb img{width:100%;height:100%;object-fit:cover;display:block}\n.nai-s-char-thumb:hover{transform:translateY(-1px) scale(1.03);box-shadow:0 6px 16px rgba(0,0,0,.16)}\n.nai-s-char-thumb:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-cover{display:flex;flex-direction:column;gap:0;overflow:hidden;border-radius:var(--r-md);background:var(--paper);box-shadow:0 0 0 1px var(--line)}\n.nai-s-cover-art{position:relative;display:block;width:100%;aspect-ratio:16/10;max-height:min(38vh,300px);padding:0;border:0;background:var(--wash);cursor:zoom-in;overflow:hidden}\n.nai-s-cover-art>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 28%;animation:nai-fade .3s ease both}\n.nai-s-cover-art>.nai-s-swatch{position:absolute;inset:0;font-size:13px}\n.nai-s-cover-scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(6,7,9,.88),rgba(6,7,9,.42) 46%,rgba(6,7,9,0));pointer-events:none}\n.nai-s-cover-text{position:absolute;left:10px;right:10px;bottom:8px;display:flex;flex-direction:column;gap:1px;color:#fff;text-align:left;pointer-events:none}\n.nai-s-cover-title{font-size:13px;font-weight:600;line-height:1.3;text-shadow:0 1px 3px rgba(0,0,0,.55);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}\n.nai-s-cover-sub{font-size:11px;color:rgba(255,255,255,.78);font-family:var(--mono);letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cover-zoom{position:absolute;top:8px;right:8px;display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:rgba(10,12,16,.5);backdrop-filter:blur(6px);color:#fff;font-size:12px;opacity:0;transition:opacity .15s}\n.nai-s-cover-art:hover .nai-s-cover-zoom,.nai-s-cover-art:focus-visible .nai-s-cover-zoom{opacity:1}\n.nai-s-cover-art:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #fff}\n.nai-s-cover-body{display:flex;flex-direction:column;gap:6px;padding:8px}\n.nai-s-nav>.nai-s-tab{padding-left:2px;padding-right:2px}\n.nai-s-style{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden}\n.nai-s-style[data-open=\"1\"]{border-color:var(--line-strong);box-shadow:0 6px 22px rgba(0,0,0,.08)}\n.nai-s-stylebar{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 8px}\n.nai-s-stylebar[data-empty=\"1\"]{background:var(--wash)}\n.nai-s-stylebar-art{flex:none;width:44px;height:58px;padding:0;overflow:hidden;border:0;border-radius:8px;background:var(--wash);cursor:pointer}\n.nai-s-stylebar-art img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-stylebar-art:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-stylebar-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}\n.nai-s-stylebar-label{font-size:11px;color:var(--ink3)}\n.nai-s-stylebar-name{font-weight:600;font-size:13.5px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-stylebar[data-empty=\"1\"] .nai-s-stylebar-name{font-weight:500;color:var(--ink2)}\n.nai-s-stylebar-tags{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3);font-size:11px}\n.nai-s-stylebar-acts{flex:none;display:flex;gap:4px;align-items:center}\n.nai-s-stylepick{display:flex;flex-direction:column;gap:8px;padding:10px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-styles{display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:9px;max-height:min(56vh,560px);overflow-y:auto;padding:2px}\n.nai-s-stylecard{position:relative;aspect-ratio:3/4;overflow:hidden;border-radius:var(--r-md);background:var(--wash);box-shadow:0 0 0 1px var(--line-soft);animation:nai-card-in .26s cubic-bezier(.16,1,.3,1) both}\n.nai-s-stylecard-pick{position:absolute;inset:0;display:block;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}\n.nai-s-stylecard-art{position:absolute;inset:0;overflow:hidden}\n.nai-s-stylecard-art img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .38s cubic-bezier(.16,1,.3,1);animation:nai-fade .3s ease both}\n.nai-s-stylecard-art>.nai-s-swatch{position:absolute;inset:0;font-size:22px}\n.nai-s-stylecard:hover .nai-s-stylecard-art img{transform:scale(1.07)}\n.nai-s-stylecard-scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(6,7,9,.9),rgba(6,7,9,.4) 44%,rgba(6,7,9,0));pointer-events:none}\n.nai-s-stylecard-text{position:absolute;left:9px;right:9px;bottom:8px;display:flex;flex-direction:column;gap:1px;color:#fff;pointer-events:none}\n.nai-s-stylecard-name{font-size:12px;font-weight:600;line-height:1.3;word-break:break-all;text-shadow:0 1px 3px rgba(0,0,0,.55);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.nai-s-stylecard-meta{font-family:var(--mono);font-size:10.5px;color:rgba(255,255,255,.72);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-stylecard[data-selected=\"1\"]{box-shadow:0 0 0 2px var(--ink)}\n.nai-s-stylecard[data-selected=\"1\"] .nai-s-stylecard-name{color:#fff}\n.nai-s-stylecard-pick:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #fff}\n.nai-s-stylecard-eye{position:absolute;top:7px;right:7px;display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:50%;background:rgba(10,12,16,.52);backdrop-filter:blur(6px);color:#fff;font-size:12px;line-height:1;cursor:zoom-in;opacity:0;transform:scale(.88);transition:opacity .15s,transform .15s,background .15s}\n.nai-s-stylecard:hover .nai-s-stylecard-eye,.nai-s-stylecard-eye:focus-visible{opacity:1;transform:none}\n.nai-s-stylecard-eye:hover{background:rgba(10,12,16,.78)}\n.nai-s-stylecard-eye:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n@media (hover:none){.nai-s-stylecard-eye{opacity:1;transform:none}.nai-s-stylecard-eye{position:absolute}}\n.nai-s-swatch{display:flex;align-items:center;justify-content:center;width:100%;height:100%;padding:0 4px;text-align:center;line-height:1.25;word-break:break-all;background:hsl(var(--hue,220) 45% 88%);color:hsl(var(--hue,220) 35% 32%);font-size:14px;font-weight:600;letter-spacing:.02em}\nbody[data-ds-dark-theme] .nai-s-swatch{background:hsl(var(--hue,220) 22% 26%);color:hsl(var(--hue,220) 45% 82%)}\n.nai-s-swatch[data-blank=\"1\"]{background:var(--paper);color:var(--ink4);font-weight:400}\n.nai-s-current .nai-s-swatch{flex:none;width:44px;height:62px;border-radius:6px}\n.nai-s-artist .nai-s-swatch{flex:none;width:34px;height:48px;border-radius:4px;font-size:12px}\n.nai-s-btn{will-change:auto}\n.nai-s-btn:active:not(:disabled){transform:scale(.972)}\n.nai-s-btn{transition:background .12s,border-color .12s,opacity .12s,transform .1s ease}\n.nai-s-tab[aria-selected=\"true\"]::after{animation:nai-tab-in .22s cubic-bezier(.16,1,.3,1) both}\n.nai-s-pane:not([hidden]){animation:nai-fade .18s ease both}\n.nai-s-flash{animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-flash[data-tone=\"busy\"]{position:relative;padding-left:22px}\n.nai-s-flash[data-tone=\"busy\"]::before{content:\"\";position:absolute;left:9px;top:50%;width:7px;height:7px;margin-top:-3.5px;border-radius:50%;background:var(--ink);animation:nai-pulse 1.3s ease-in-out infinite}\n.nai-s-stylepick,.nai-s-editor{animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-char{animation:nai-card-in .26s cubic-bezier(.16,1,.3,1) both}\n.nai-s-cgroup{animation:nai-fade .22s ease both}\n.nai-s-shot,.nai-s-gal-tile{transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s}\n.nai-s-shot:hover{transform:translateY(-1px);box-shadow:0 6px 18px rgba(0,0,0,.14)}\n.nai-s-shot img,.nai-s-charref-art img,.nai-s-char-thumb img{animation:nai-fade .3s ease both}\n.nai-s-balance-row{animation:nai-fade .24s ease both}\n@keyframes nai-fade{from{opacity:0}to{opacity:1}}\n@keyframes nai-rise-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}\n@keyframes nai-card-in{from{opacity:0;transform:translateY(6px) scale(.985)}to{opacity:1;transform:none}}\n@keyframes nai-tab-in{from{opacity:0;transform:scaleX(.25)}to{opacity:1;transform:none}}\n@keyframes nai-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.82)}}\n@keyframes nai-step-next{from{opacity:0;transform:translateX(26px)}to{opacity:1;transform:none}}\n@keyframes nai-step-prev{from{opacity:0;transform:translateX(-26px)}to{opacity:1;transform:none}}\n@media (prefers-reduced-motion:reduce){\n.nai-s *,.nai-s *::before,.nai-s *::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}\n.nai-s-viewer-nav{opacity:1!important}\n.nai-s-flash[data-tone=\"busy\"]::before{animation:nai-pulse 1.8s ease-in-out infinite!important;animation-duration:1.8s!important;animation-iteration-count:infinite!important}\n}\n\n/* ============================================================================\n   Desktop Studio Upgrades (Option B + Option C + About & Auto-Update)\n   Strictly aligned with DESIGN.md: 8px rhythm, 1px borders, monochrome chrome,\n   status-only semantic colors, dark-first + light-isomorphic tokens.\n   ============================================================================ */\n\n/* Shell layout: narrow sidebar keeps top tabs; wide plugin page (>=1100px) uses left icon rail */\n.nai-s-shell{display:flex;flex-direction:column;flex:1;min-height:0}\n.nai-s-rail{display:none}\n.nai-s-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}\n.nai-s-status-bar{display:flex;align-items:center;gap:6px;padding:6px 10px 2px 14px}\n.nai-s-status-bar .nai-s-status{padding:4px 0;flex:1;min-width:0}\n.nai-s-cmd-trigger{flex:none;display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font:inherit;font-size:11.5px;cursor:pointer;transition:border-color .12s,color .12s}\n.nai-s-cmd-trigger:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-kbd{display:inline-flex;align-items:center;height:18px;padding:0 5px;border:1px solid var(--line);border-radius:4px;background:var(--paper);color:var(--ink3);font-family:var(--mono);font-size:10px;line-height:1}\n.nai-s-tab-inner{display:inline-flex;align-items:center;justify-content:center;gap:5px;position:relative}\n.nai-s-tab-dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}\n.nai-s-tab-dot[data-ready=\"1\"]{background:var(--ok)}\n\n@media (min-width:1100px){\n  .nai-s-page{max-width:min(1480px,96vw)}\n  .nai-s-page .nai-s-shell{flex-direction:row}\n  .nai-s-page .nai-s-nav{display:none}\n  .nai-s-page .nai-s-rail{display:flex;flex-direction:column;flex:none;width:168px;padding:12px 8px;gap:4px;border-right:1px solid var(--line-soft);background:var(--wash)}\n  .nai-s-rail-btn{display:flex;align-items:center;gap:9px;width:100%;height:34px;padding:0 10px;border:1px solid transparent;border-radius:var(--r-sm);background:none;color:var(--ink2);font:inherit;font-size:13px;text-align:left;cursor:pointer;transition:background .12s,color .12s,border-color .12s}\n  .nai-s-rail-btn:hover{background:var(--hover);color:var(--ink)}\n  .nai-s-rail-btn[aria-selected=\"true\"]{background:var(--paper);border-color:var(--line);color:var(--ink);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent)}\n  .nai-s-rail-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n  .nai-s-rail-foot{margin-top:auto;padding-top:8px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:6px}\n  .nai-s-rail-ver{padding:0 10px;font-family:var(--mono);font-size:11px;color:var(--ink3);display:flex;align-items:center;gap:6px}\n}\n\n/* Split-pane desktop studio grids (>= 920px inside plugin page) */\n.nai-s-split{display:flex;flex-direction:column;gap:12px}\n.nai-s-split-left,.nai-s-split-right{display:flex;flex-direction:column;gap:12px;min-width:0}\n@media (min-width:920px){\n  .nai-s-page .nai-s-split-create{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(320px,.9fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-create>.nai-s-split-right{position:sticky;top:0}\n  .nai-s-page .nai-s-split-edit{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-edit>.nai-s-split-right{position:sticky;top:0}\n  .nai-s-page .nai-s-split-gallery{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(300px,.85fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-gallery>.nai-s-split-right{position:sticky;top:0}\n}\n\n/* VirtualGrid */\n.nai-s-vgrid{display:grid;align-content:start}\n.nai-s-vgrid .nai-s-shot{aspect-ratio:2/3}\n.nai-s-vgrid-scroll{scrollbar-width:thin}\n\n/* Unified DESIGN.md Picker Modals */\n.nai-s-modal-backdrop{position:fixed;inset:0;z-index:2147483000;background:rgba(8,9,11,.46);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:24px;animation:nai-fade .14s ease both}\n.nai-s-modal{width:min(800px,94vw);max-height:80vh;display:flex;flex-direction:column;overflow:hidden;border-radius:var(--r-md);border:1px solid var(--line);background:var(--paper);color:var(--ink);box-shadow:0 16px 48px rgba(0,0,0,.28);animation:nai-rise-in .16s ease both}\n.nai-s-modal-head{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-modal-grid{padding:12px;overflow-y:auto;flex:1 1 auto;min-height:0;display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(132px,1fr))}\n.nai-s-modal-card{padding:6px;cursor:pointer;text-align:left;border-radius:var(--r-sm);border:1px solid var(--line);background:var(--paper);color:var(--ink);transition:border-color .12s,background .12s}\n.nai-s-modal-card:hover{background:var(--hover);border-color:var(--line-strong)}\n.nai-s-modal-card[data-selected=\"1\"]{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}\n.nai-s-modal-card>img{display:block;width:100%;height:120px;object-fit:contain;border-radius:4px;background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-modal-card-name{margin-top:6px;font-size:11px;color:var(--ink3);word-break:break-all;line-height:1.35}\n\n/* Toast Stack */\n.nai-s-toasts{position:fixed;right:16px;bottom:16px;z-index:2147483300;display:flex;flex-direction:column;gap:8px;max-width:min(360px,calc(100vw - 32px));pointer-events:none}\n.nai-s-toast{pointer-events:auto;display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.16);animation:nai-rise-in .16s ease both}\n.nai-s-toast-msg{flex:1;min-width:0;word-break:break-word}\n.nai-s-toast-x{flex:none;border:0;background:none;color:var(--ink3);font:inherit;cursor:pointer;padding:0 2px}\n.nai-s-toast-x:hover{color:var(--ink)}\n\n/* Command Palette (Ctrl+K) */\n.nai-s-cmdk-backdrop{position:fixed;inset:0;z-index:2147483250;background:rgba(8,9,11,.46);backdrop-filter:blur(4px);display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;animation:nai-fade .12s ease both}\n.nai-s-cmdk{width:min(540px,94vw);max-height:66vh;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--paper);color:var(--ink);box-shadow:0 20px 60px rgba(0,0,0,.32);animation:nai-rise-in .14s ease both}\n.nai-s-cmdk-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line-soft)}\n.nai-s-cmdk-input{flex:1;min-width:0;border:0;outline:none;background:none;color:var(--ink);font:inherit;font-size:13.5px}\n.nai-s-cmdk-list{flex:1;min-height:0;overflow-y:auto;padding:6px}\n.nai-s-cmdk-empty{padding:24px 12px;text-align:center;color:var(--ink3);font-size:12px}\n.nai-s-cmdk-item{display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;border:0;border-radius:var(--r-sm);background:none;color:var(--ink);font:inherit;font-size:12.5px;text-align:left;cursor:pointer}\n.nai-s-cmdk-item[aria-selected=\"true\"]{background:var(--hover)}\n.nai-s-cmdk-group{flex:none;min-width:52px;font-size:11px;color:var(--ink3)}\n.nai-s-cmdk-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cmdk-hint{flex:none;color:var(--ink3);font-size:11px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cmdk-foot{display:flex;align-items:center;gap:6px;padding:6px 12px;border-top:1px solid var(--line-soft);background:var(--wash);color:var(--ink3);font-size:11px}\n\n/* Prompt Token & Weight Bar */\n.nai-s-tokenbar{display:flex;flex-direction:column;gap:6px;padding:6px 8px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-tokenbar-row{display:flex;align-items:center;gap:6px}\n.nai-s-tokenbar-acts{display:inline-flex;align-items:center;gap:2px}\n.nai-s-tokenbar-pills{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-wchip{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;border:1px solid var(--line);background:var(--paper);color:var(--ink2);font-size:10.5px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-wchip[data-neg=\"1\"]{border-color:color-mix(in srgb,var(--warn) 40%,var(--line));color:var(--warn)}\n.nai-s-wchip[data-kind=\"char\"]{border-color:var(--ink3);color:var(--ink)}\n\n/* Inpaint Canvas Zoom & Brush Cursor */\n.nai-s-canvas-viewport{overflow:auto;max-height:min(62vh,640px);border:1px solid var(--line);border-radius:var(--r-md);background:var(--wash);padding:8px;display:flex;justify-content:center}\n.nai-s-canvas-viewport .nai-s-canvas{border:0;flex:none;transform-origin:top center;transition:transform .14s ease}\n.nai-s-brush-ring{position:absolute;pointer-events:none;border-radius:50%;border:1.5px solid #ff3b30;box-shadow:0 0 0 1px rgba(255,255,255,.7);transform:translate(-50%,-50%);z-index:2}\n.nai-s-brush-ring[data-erase=\"1\"]{border-style:dashed;border-color:var(--ink)}\n\n/* Before / After Compare Slider */\n.nai-s-compare{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-compare-head{display:flex;align-items:center;gap:8px;font-size:12px}\n.nai-s-compare-stage{position:relative;overflow:hidden;border-radius:var(--r-sm);border:1px solid var(--line-soft);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px;cursor:ew-resize;user-select:none;touch-action:none;max-height:min(52vh,520px);display:flex;align-items:center;justify-content:center}\n.nai-s-compare-stage:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-compare-img{display:block;width:100%;max-height:min(52vh,520px);object-fit:contain;pointer-events:none}\n.nai-s-compare-clip{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}\n.nai-s-compare-divider{position:absolute;top:0;bottom:0;width:1.5px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.45);transform:translateX(-50%);pointer-events:none}\n.nai-s-compare-handle{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:var(--primary);color:var(--on-primary);border:1.5px solid #fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35)}\n.nai-s-compare-tag{position:absolute;bottom:8px;padding:2px 7px;border-radius:4px;background:rgba(12,14,18,.72);color:#fff;font-size:11px;pointer-events:none}\n.nai-s-compare-tag[data-side=\"before\"]{left:8px}\n.nai-s-compare-tag[data-side=\"after\"]{right:8px}\n\n/* Session Timeline */\n.nai-s-timeline{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-timeline-head{display:flex;align-items:center;gap:6px;font-size:12px}\n.nai-s-timeline-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto}\n.nai-s-tl-item{display:flex;align-items:center;gap:8px;padding:6px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-tl-thumb{flex:none;width:36px;height:48px;padding:0;border:0;border-radius:4px;overflow:hidden;cursor:pointer;background:var(--paper)}\n.nai-s-tl-thumb>img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-tl-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}\n.nai-s-tl-meta{font-size:10.5px;color:var(--ink3);display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nai-s-tl-diff{padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}\n.nai-s-tl-prompt{font-size:11.5px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)}\n\n/* Inline Gallery Inspector (Wide Desktop) */\n.nai-s-inspector{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-inspector-art{position:relative;border-radius:var(--r-sm);overflow:hidden;background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px;cursor:zoom-in}\n.nai-s-inspector-art>img{display:block;width:100%;max-height:min(48vh,460px);object-fit:contain}\n.nai-s-inspector-zoom{position:absolute;top:8px;right:8px;width:28px;height:28px;border:0;border-radius:50%;background:rgba(10,12,16,.58);color:#fff;font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center}\n.nai-s-inspector-name{font-size:12px;font-weight:600;word-break:break-all}\n.nai-s-gal-tile[data-inspected=\"1\"]{box-shadow:0 0 0 2px var(--ink)}\n@media (max-width:919px){\n  .nai-s-gallery-inspector-col{display:none}\n}\n\n/* About & Auto-Update Tab */\n.nai-s-about{max-width:760px}\n.nai-s-about-card{display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent)}\n.nai-s-about-hero{display:flex;flex-direction:column;gap:4px}\n.nai-s-about-title-wrap{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-about-name{font-size:15px;font-weight:600;letter-spacing:-.01em}\n.nai-s-about-kv{display:grid;grid-template-columns:88px minmax(0,1fr);gap:6px 12px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft)}\n.nai-s-progress{display:flex;flex-direction:column;gap:6px}\n.nai-s-progress-track{height:6px;border-radius:3px;background:var(--wash);overflow:hidden;border:1px solid var(--line-soft)}\n.nai-s-progress-bar{height:100%;background:var(--primary);border-radius:3px;transition:width .2s ease}\n.nai-s-progress-bar[data-indeterminate=\"1\"]{animation:nai-pulse 1.3s ease-in-out infinite}\n.nai-s-release-notes{margin:0;max-height:240px;overflow:auto;padding:8px 10px;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}\n\n\n/* ---- v1.0.2: Virtual folders, Danbooru online tags, Precise Reference & inline char editor ---- */\n.nai-s-folderbar {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.nai-s-chip-add {\n  border-style: dashed;\n  color: var(--ink3);\n}\n.nai-s-artist-wrap {\n  display: flex;\n  align-items: stretch;\n  gap: 4px;\n}\n.nai-s-artist-wrap > .nai-s-artist {\n  flex: 1;\n  min-width: 0;\n}\n.nai-s-artist-folder-sel {\n  width: 82px;\n  min-width: 64px;\n  font-size: 11px;\n  padding: 2px 4px;\n  border-radius: 6px;\n}\n.nai-s-char-inline-edit {\n  margin-top: 8px;\n  border-left: 2px solid var(--accent, var(--ink));\n}\n.nai-s-pref-row {\n  display: flex;\n  gap: 10px;\n  padding: 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg2);\n}\n.nai-s-pref-thumb {\n  width: 64px;\n  height: 86px;\n  object-fit: cover;\n  border-radius: 6px;\n  border: 1px solid var(--line);\n  flex-shrink: 0;\n  background: var(--bg);\n}\n.nai-s-pref-body {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n.nai-s-pref-name {\n  font-size: 12px;\n  font-weight: 600;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-pref-picker {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));\n  gap: 6px;\n  max-height: 200px;\n  overflow-y: auto;\n  padding: 6px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg);\n}\n.nai-s-pref-pick {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 3px;\n  padding: 3px;\n  border: 1px solid var(--line);\n  border-radius: 6px;\n  background: var(--bg2);\n  color: var(--ink);\n  cursor: pointer;\n  font-size: 11px;\n}\n.nai-s-pref-pick:hover {\n  border-color: var(--ink3);\n}\n.nai-s-pref-pick img {\n  width: 100%;\n  height: 68px;\n  object-fit: cover;\n  border-radius: 4px;\n}\n.nai-s-pref-pick span {\n  width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  text-align: center;\n}\n.nai-s-db-count {\n  font-size: 10px;\n  color: var(--ink3);\n  margin-left: 4px;\n}\n"
+      module.exports = ".nai-s{--ink:var(--dsw-alias-label-primary,#0f1115);--ink2:var(--dsw-alias-label-secondary,#61666b);--ink3:var(--dsw-alias-label-tertiary,#81858c);--ink4:var(--dsw-alias-label-caption,#adb2b8);--line:var(--dsw-alias-border-l2,rgba(0,0,0,.1));--line-soft:var(--dsw-alias-border-l1,rgba(0,0,0,.04));--line-strong:var(--dsw-alias-border-l4,rgba(0,0,0,.16));--paper:var(--dsw-alias-bg-layer-1,#fff);--wash:var(--dsw-alias-bg-module-platform,#f5f6f7);--hover:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));--press:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));--primary:var(--dsw-alias-brand-primary,#0f1115);--on-primary:var(--dsw-alias-label-primary-foreground,#fff);--ok:#1f9d55;--warn:#c27c0e;--bad:#d93025;--r-sm:var(--dsw-radius-sm,8px);--r-md:var(--dsw-radius-md,12px);--mono:var(--dsw-font-markdown-code-font-family,\"SF Mono\",Consolas,monospace);--focus:0 0 0 2px var(--paper),0 0 0 4px var(--ink3);display:flex;flex-direction:column;height:100%;min-height:0;font-size:13px;line-height:1.5;color:var(--ink);background:var(--paper)}\n.nai-s *{box-sizing:border-box}\n.nai-s [hidden]{display:none!important}\n.nai-s-head{flex:none;border-bottom:1px solid var(--line-soft)}\n.nai-s-status{display:flex;align-items:center;gap:8px;width:100%;padding:10px 14px 4px;border:0;background:none;color:var(--ink2);font:inherit;font-size:11.5px;letter-spacing:.01em;text-align:left;cursor:pointer}\n.nai-s-status:hover .nai-s-status-txt{color:var(--ink)}\n.nai-s-status:focus-visible{outline:none;box-shadow:var(--focus);border-radius:var(--r-sm)}\n.nai-s-status-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-mono{font-family:var(--mono);font-size:11.5px;letter-spacing:-.01em}\n.nai-s-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--ink4)}\n.nai-s-dot[data-ok=\"1\"]{background:var(--ok)}\n.nai-s-dot[data-ok=\"0\"]{background:var(--bad)}\n.nai-s-dot[data-ok=\"w\"]{background:var(--warn)}\n.nai-s-nav{display:flex;gap:2px;padding:4px 10px 0}\n.nai-s-tab{position:relative;flex:1;padding:9px 4px 10px;border:0;background:none;color:var(--ink3);font:inherit;font-size:13px;cursor:pointer;border-radius:var(--r-sm) var(--r-sm) 0 0}\n.nai-s-tab:hover{color:var(--ink)}\n.nai-s-tab[aria-selected=\"true\"]{color:var(--ink);font-weight:600}\n.nai-s-tab[aria-selected=\"true\"]::after{content:\"\";position:absolute;left:22%;right:22%;bottom:-1px;height:2px;border-radius:2px;background:var(--ink)}\n.nai-s-tab:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-flash{display:flex;gap:8px;align-items:flex-start;margin:8px 14px 0;padding:8px 11px;border-radius:var(--r-md);font-size:12px;line-height:1.5;word-break:break-word}\n.nai-s-flash[data-tone=\"bad\"]{background:color-mix(in srgb,var(--bad) 9%,transparent);color:var(--bad)}\n.nai-s-flash[data-tone=\"ok\"]{background:color-mix(in srgb,var(--ok) 10%,transparent);color:var(--ok)}\n.nai-s-flash>span{flex:1}\n.nai-s-flash>button{flex:none;border:0;background:none;color:inherit;font:inherit;cursor:pointer;opacity:.7;padding:0 2px}\n.nai-s-body{flex:1;min-height:0;overflow-y:auto;padding:14px 14px 34px;scrollbar-gutter:stable}\n/* 插件页位置：自适应宽度。窄窗口等同于侧栏；宽窗口放宽容器并加列。 */\n.nai-s-page{height:100%;width:100%;max-width:clamp(720px,94vw,1120px);margin:0 auto;border-left:1px solid var(--line-soft);border-right:1px solid var(--line-soft);background:var(--paper)}\n.nai-s-page .nai-s-body{padding:16px 22px 44px}\n.nai-s-page .nai-s-row{gap:12px}\n.nai-s-page .nai-s-pane,.nai-s-page .nai-s-stack{gap:12px}\n@media (min-width:1100px){\n  .nai-s-page{max-width:1240px}\n  .nai-s-page .nai-s-grid{grid-template-columns:repeat(3,minmax(0,1fr))}\n  .nai-s-page .nai-s-body{padding:18px 26px 48px}\n  /* 宽屏下导航不拉成一整排巨大的页签，靠左紧凑排列。 */\n  .nai-s-page .nai-s-nav{justify-content:flex-start;padding-left:14px}\n  .nai-s-page .nai-s-tab{flex:0 0 auto;padding-left:16px;padding-right:16px}\n}\n@media (min-width:1440px){\n  .nai-s-page{max-width:1520px}\n  .nai-s-page .nai-s-grid{grid-template-columns:repeat(4,minmax(0,1fr))}\n  .nai-s-page .nai-s-body{padding:20px 30px 56px}\n}\n.nai-s-pane{display:flex;flex-direction:column;gap:12px}\n.nai-s-stack{display:flex;flex-direction:column;gap:12px}\n.nai-s-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-sp{flex:1}\n.nai-s-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px}\n.nai-s-grid>.nai-s-wide{grid-column:1/-1}\n.nai-s-field{display:flex;flex-direction:column;gap:4px;min-width:0}\n.nai-s-label{font-size:11px;font-weight:500;letter-spacing:.04em;color:var(--ink3)}\n.nai-s-hint{margin:0;font-size:11.5px;line-height:1.55;color:var(--ink3)}\n.nai-s-hint code,.nai-s-cmd{font-family:var(--mono);font-size:11.5px}\n.nai-s-cmd{display:block;padding:7px 9px;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);user-select:all;word-break:break-all}\n.nai-s-path{font-family:var(--mono);font-size:11px;color:var(--ink3);word-break:break-all}\n.nai-s-in{width:100%;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font:inherit;font-size:13px;outline:none;transition:border-color .12s}\n.nai-s-in.nai-s-mono{font-family:var(--mono);font-size:12px}\ntextarea.nai-s-in{height:auto;padding:7px 9px;resize:vertical;line-height:1.5}\nselect.nai-s-in{padding-right:4px}\n.nai-s-in:hover{border-color:var(--line-strong)}\n.nai-s-in:focus{border-color:var(--ink3);box-shadow:0 0 0 3px color-mix(in srgb,var(--ink3) 16%,transparent)}\ninput[type=range].nai-s-range{width:100%;accent-color:var(--primary)}\n.nai-s-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:background .12s,border-color .12s,opacity .12s}\n.nai-s-btn:hover:not(:disabled){background:var(--hover);border-color:var(--line-strong)}\n.nai-s-btn:active:not(:disabled){background:var(--press)}\n.nai-s-btn:disabled{opacity:.45;cursor:default}\n.nai-s-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-btn[data-kind=\"primary\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--primary) 28%,transparent)}\n.nai-s-btn[data-kind=\"primary\"]:hover:not(:disabled){background:var(--primary);opacity:.86}\n.nai-s-btn[data-kind=\"ghost\"]{border-color:transparent;background:none;color:var(--ink2)}\n.nai-s-btn[data-kind=\"ghost\"]:hover:not(:disabled){color:var(--ink)}\n.nai-s-btn[data-kind=\"danger\"]:hover:not(:disabled){color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}\n.nai-s-btn[data-size=\"s\"]{height:24px;padding:0 8px;font-size:12px}\n.nai-s-btn[aria-pressed=\"true\"]{background:var(--press);border-color:var(--line-strong)}\n.nai-s-seg{display:flex;padding:2px;border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-seg>button{flex:1;height:26px;border:0;border-radius:calc(var(--r-sm) - 2px);background:none;color:var(--ink3);font:inherit;font-size:12px;cursor:pointer}\n.nai-s-seg>button:hover{color:var(--ink)}\n.nai-s-seg>button[aria-pressed=\"true\"]{background:var(--paper);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 1px var(--line-soft)}\n.nai-s-seg>button:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-composer{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden;transition:border-color .12s}\n.nai-s-composer:focus-within{border-color:var(--ink3);box-shadow:0 0 0 3px var(--hover)}\n.nai-s-composer textarea{display:block;width:100%;min-height:96px;padding:10px 12px;border:0;outline:none;resize:vertical;background:none;color:var(--ink);font-family:var(--mono);font-size:12.5px;line-height:1.6}\n.nai-s-composer-bar{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-composer-bar .nai-s-in{width:auto;height:28px}\n.nai-s-receipt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3)}\n/* 读图参数：单独一栏展示，不占用「当前提示词」的输入框 */\n.nai-s-reader{border:1px solid var(--line);border-radius:var(--r-md);background:var(--wash);padding:10px 12px;display:flex;flex-direction:column;gap:8px}\n.nai-s-reader-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-reader-head>strong{font-size:12px;font-weight:600;color:var(--ink2)}\n.nai-s-reader-file{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3);max-width:60%}\n.nai-s-reader-meta{display:flex;flex-wrap:wrap;gap:4px 6px}\n.nai-s-reader-field{display:flex;flex-direction:column;gap:3px}\n.nai-s-reader-field>span{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--ink3)}\n.nai-s-reader-val{max-height:96px;overflow:auto;margin:0;padding:7px 9px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font-family:var(--mono);font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word}\n.nai-s-reader-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nai-s-pills{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-pill{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:0;border-radius:11px;background:var(--wash);color:var(--ink2);font:inherit;font-size:11.5px}\n.nai-s-pill[data-tone=\"ok\"]{color:var(--ok);background:color-mix(in srgb,var(--ok) 10%,transparent)}\n.nai-s-pill[data-tone=\"warn\"]{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}\n.nai-s-pill[data-tone=\"bad\"]{color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent)}\nbutton.nai-s-pill{cursor:pointer}\nbutton.nai-s-pill:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-card{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent);transition:border-color .15s,box-shadow .15s}\n.nai-s-card:hover{border-color:var(--line-strong);box-shadow:0 2px 6px color-mix(in srgb,var(--ink) 7%,transparent)}\n.nai-s-card>summary{display:flex;align-items:baseline;gap:10px;padding:10px 12px;list-style:none;cursor:pointer;border-radius:var(--r-md)}\n.nai-s-card>summary::-webkit-details-marker{display:none}\n.nai-s-card>summary::before{content:\"\";flex:none;align-self:center;width:6px;height:6px;margin-right:-2px;border-right:1.5px solid var(--ink3);border-bottom:1.5px solid var(--ink3);transform:rotate(-45deg);transition:transform .15s}\n.nai-s-card[open]>summary::before{transform:rotate(45deg)}\n.nai-s-card>summary:hover{background:var(--hover)}\n.nai-s-card>summary:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-card-title{flex:none;font-size:13px;font-weight:600;letter-spacing:.01em}\n.nai-s-card-sum{flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3)}\n.nai-s-card-body{display:flex;flex-direction:column;gap:10px;padding:2px 12px 12px}\n.nai-s-switch{display:flex;align-items:flex-start;gap:10px}\n.nai-s-switch>div{flex:1;min-width:0}\n.nai-s-switch-name{font-size:13px}\n.nai-s-switch-btn{position:relative;flex:none;width:34px;height:20px;margin-top:1px;border:0;border-radius:10px;background:var(--line-strong);cursor:pointer;transition:background .15s}\n.nai-s-switch-btn::after{content:\"\";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}\n.nai-s-switch-btn[aria-checked=\"true\"]{background:var(--primary)}\n.nai-s-switch-btn[aria-checked=\"true\"]::after{transform:translateX(14px)}\n.nai-s-switch-btn:disabled{opacity:.5}\n.nai-s-switch-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-sect{display:flex;align-items:center;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line-soft);font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--ink3)}\n.nai-s-shot{position:relative;display:block;overflow:hidden;border-radius:var(--r-sm);border:1px solid var(--line-soft);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-shot img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-shot[data-hero=\"1\"]{height:min(46vh,520px)}\n.nai-s-shot[data-hero=\"1\"] img{object-fit:contain}\n.nai-s-shot-act{position:absolute;right:6px;bottom:6px;opacity:0;transition:opacity .12s}\n.nai-s-shot:hover .nai-s-shot-act,.nai-s-shot:focus-within .nai-s-shot-act{opacity:1}\n.nai-s-shot-act .nai-s-btn{height:24px;padding:0 9px;font-size:12px;background:color-mix(in srgb,var(--paper) 88%,transparent);backdrop-filter:blur(6px)}\n.nai-s-shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(82px,1fr));gap:6px}\n.nai-s-shots .nai-s-shot{aspect-ratio:2/3}\n.nai-s-empty{padding:30px 18px;border:1px dashed var(--line);border-radius:var(--r-md);background:color-mix(in srgb,var(--wash) 55%,transparent);color:var(--ink3);font-size:12px;line-height:1.6;text-align:center}\n.nai-s-pick{display:flex;gap:10px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:var(--r-md)}\n.nai-s-pick-thumb{flex:none;width:52px;height:72px;overflow:hidden;border-radius:6px;background:var(--wash)}\n.nai-s-pick-thumb img{width:100%;height:100%;object-fit:cover;display:block}\n.nai-s-pick-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}\n.nai-s-pick-name{font-size:12px;color:var(--ink2);word-break:break-all}\n.nai-s-canvas{position:relative;overflow:hidden;align-self:center;width:min(100%,calc(52vh * var(--ar,0.684)));border:1px solid var(--line);border-radius:var(--r-md);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-canvas canvas{display:block;width:100%;height:auto}\n.nai-s-canvas canvas+canvas{position:absolute;inset:0;height:100%;opacity:.45;cursor:crosshair;touch-action:none}\n.nai-s-artists{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;max-height:min(56vh,560px);overflow-y:auto;padding:1px}\n.nai-s-artist{display:flex;gap:8px;align-items:center;padding:5px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:none;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}\n.nai-s-artist:hover{background:var(--hover)}\n.nai-s-artist[aria-pressed=\"true\"]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}\n.nai-s-artist:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-artist img,.nai-s-artist-ph{flex:none;width:34px;height:48px;border-radius:4px;object-fit:cover;background:var(--wash)}\n.nai-s-artist-name{flex:1;min-width:0;line-height:1.35;word-break:break-word}\n.nai-s-current{display:flex;gap:10px;align-items:center;padding:8px;border-radius:var(--r-md);background:var(--wash)}\n.nai-s-current img{flex:none;width:44px;height:62px;border-radius:6px;object-fit:cover}\n.nai-s-chips{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-chip{display:inline-flex;align-items:baseline;gap:5px;height:26px;padding:0 10px;border:1px solid var(--line);border-radius:13px;background:none;color:var(--ink2);font:inherit;font-size:12px;cursor:pointer}\n.nai-s-chip:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-chip[aria-pressed=\"true\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}\n.nai-s-chip[data-missing=\"1\"]{border-style:dashed;color:var(--ink4)}\n.nai-s-chip:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-chip-n{font-family:var(--mono);font-size:10.5px;opacity:.75}\n.nai-s-hit{padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-md)}\n.nai-s-hit-head{display:flex;align-items:baseline;gap:8px}\n.nai-s-hit-title{flex:1;min-width:0;font-weight:600;word-break:break-word}\n.nai-s-hit-lib{flex:none;font-size:11px;color:var(--ink3)}\n.nai-s-hit-keys{margin-top:2px;font-size:11.5px;color:var(--ink3);word-break:break-word}\n.nai-s-hit pre{margin:8px 0 0;padding:8px 10px;max-height:9.5em;overflow:hidden;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}\n.nai-s-hit pre[data-open=\"1\"]{max-height:none}\n.nai-s-hit-acts{display:flex;gap:6px;margin-top:8px}\n.nai-s-keyrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:8px 0;border-top:1px solid var(--line-soft)}\n.nai-s-keyrow:first-child{border-top:0;padding-top:0}\n.nai-s-keyrow .nai-s-dot{grid-row:span 2}\n.nai-s-keyrow-acts{grid-row:span 2;display:flex;gap:4px}\n.nai-s-checks{display:flex;flex-direction:column;gap:3px;max-height:300px;overflow-y:auto;font-size:12px}\n.nai-s-check{display:flex;gap:7px;align-items:baseline}\n.nai-s-check>.nai-s-dot{align-self:center}\n.nai-s-check-name{flex:1;min-width:0}\n.nai-s-check-detail{display:block;color:var(--ink3);font-size:11px;word-break:break-all}\n.nai-s-savebar{flex:none;display:flex;align-items:center;gap:8px;padding:9px 14px;border-top:1px solid var(--line);background:var(--wash)}\n.nai-s-savebar>span{flex:1;font-size:12px;color:var(--ink2)}\n@container (max-width:300px){.nai-s-grid{grid-template-columns:minmax(0,1fr)}.nai-s-artists{grid-template-columns:minmax(0,1fr)}}\n.nai-s-write{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden;transition:border-color .12s}\n.nai-s-write:focus-within{border-color:var(--ink3);box-shadow:0 0 0 3px var(--hover)}\n.nai-s-write[data-drop=\"1\"]{border-color:var(--ink);border-style:dashed}\n/* 氛围转移 strip: one quiet line while empty, a card once a reference is in. */\n.nai-s-vibe{display:flex;flex-direction:column;gap:6px;margin:0 0 8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);transition:border-color .12s}\n.nai-s-vibe[data-drop=\"1\"]{border-color:var(--ink);border-style:dashed}\n.nai-s-vibe[data-on=\"1\"]{background:var(--wash)}\n.nai-s-vibe-head{display:flex;align-items:center;gap:8px}\n.nai-s-vibe-title{font-size:12px;font-weight:600;color:var(--ink2);letter-spacing:.02em}\n.nai-s-vibe-list{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-vibe-list>.nai-s-tok>img{width:22px;height:22px}\n.nai-s-vibe-knobs{display:flex;flex-wrap:wrap;gap:10px 16px}\n.nai-s-vibe-knob{display:flex;flex:1 1 140px;flex-direction:column;gap:3px;min-width:0;font-size:11.5px;color:var(--ink3)}\n.nai-s-vibe-knob>input[type=range]{width:100%;height:16px;margin:0;accent-color:var(--ink2)}\n.nai-s-write-head{display:flex;align-items:center;gap:8px;padding:8px 12px 0;font-size:12px;color:var(--ink3)}\n.nai-s-write textarea{display:block;width:100%;min-height:64px;padding:6px 12px 8px;border:0;outline:none;resize:vertical;background:none;color:var(--ink);font:inherit;font-size:13px;line-height:1.55}\n.nai-s-attach{display:flex;flex-wrap:wrap;gap:6px;padding:0 12px 8px}\n.nai-s-tok{display:inline-flex;align-items:center;gap:6px;max-width:100%;height:26px;padding:0 4px 0 6px;border:1px solid var(--line);border-radius:13px;background:var(--wash);color:var(--ink2);font-size:12px}\n.nai-s-tok>img{width:18px;height:18px;border-radius:4px;object-fit:cover}\n.nai-s-tok>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-tok>button{flex:none;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:none;color:var(--ink3);font:inherit;line-height:1;cursor:pointer}\n.nai-s-tok>button:hover{background:var(--press);color:var(--ink)}\n.nai-s-tok[data-kind=\"char\"]{border-color:color-mix(in srgb,var(--ink) 25%,transparent)}\n.nai-s-write-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 6px 6px 8px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-check-inline{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink2);cursor:pointer}\n.nai-s-check-inline input{accent-color:var(--primary);margin:0}\n.nai-s-cap{display:flex;flex-direction:column;gap:8px}\n.nai-s-cap-head{display:flex;align-items:center;gap:8px}\n.nai-s-cap-head>strong{font-size:12px;font-weight:600;color:var(--ink2)}\n.nai-s-cap-tools>select{flex:0 1 auto;width:auto;min-width:0;max-width:60%;height:24px;padding:0 6px;font-size:12px}\n.nai-s-cap-head>select{width:auto;max-width:52%;height:24px;font-size:12px}\n.nai-s-cap-pair{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:6px}\n.nai-s-cap-pair textarea{min-height:58px}\n.nai-s-cap-pair textarea.nai-s-neg{background:color-mix(in srgb,var(--bad) 3%,var(--paper))}\n.nai-s-charrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px}\n.nai-s-adder{width:auto;max-width:14em;height:26px;padding:0 8px;border-radius:999px;font-size:12px;color:var(--ink2);flex:0 1 auto}\n.nai-s-adder:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-chartag{display:inline-flex;align-items:center;overflow:hidden;border:1px solid var(--line);border-radius:999px;background:var(--paper);animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-chartag[data-open=\"1\"]{border-color:var(--ink);background:color-mix(in srgb,var(--ink) 7%,var(--paper))}\n.nai-s-chartag-main{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 2px 0 10px;border:0;background:none;color:inherit;font:inherit;font-size:12px;cursor:pointer;border-radius:999px 0 0 999px}\n.nai-s-chartag-main:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-chartag-name{max-width:9.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}\n.nai-s-chartag-pos{padding:0 5px;border-radius:6px;background:var(--wash);color:var(--ink3);font-family:var(--mono);font-size:10.5px;line-height:16px}\n.nai-s-chartag[data-open=\"1\"] .nai-s-chartag-pos{background:var(--paper);color:var(--ink2)}\n.nai-s-chartag-x{display:flex;align-items:center;justify-content:center;width:22px;height:26px;border:0;background:none;color:var(--ink3);font:inherit;font-size:13px;line-height:1;cursor:pointer;border-radius:0 999px 999px 0}\n.nai-s-chartag-x:hover{background:var(--press);color:var(--ink)}\n.nai-s-chartag-x:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-row-card{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 10px;padding:8px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-row-card>.nai-s-cap-pair{grid-column:2}\n.nai-s-row-top{grid-column:2;display:flex;align-items:center;gap:6px;min-width:0}\n.nai-s-row-top>input{flex:1;min-width:0;height:24px;font-size:12px}\n.nai-s-row-num{font-family:var(--mono);font-size:11px;color:var(--ink3)}\n.nai-s-grid5{grid-row:1/span 2;display:grid;grid-template-columns:repeat(5,12px);grid-auto-rows:12px;gap:2px;align-self:start;padding:3px;border-radius:6px;background:var(--wash);outline:none}\n.nai-s-grid5:focus-visible{box-shadow:var(--focus)}\n.nai-s-grid5>span{border-radius:2px;background:color-mix(in srgb,var(--ink) 9%,transparent);cursor:pointer}\n.nai-s-grid5>span:hover{background:color-mix(in srgb,var(--ink) 25%,transparent)}\n.nai-s-grid5>span[data-on=\"1\"]{background:var(--ink)}\n.nai-s-grid5[data-auto=\"1\"]>span[data-mid=\"1\"]{box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--ink) 30%,transparent)}\n.nai-s-grid5-cap{grid-row:3;justify-self:center;font-family:var(--mono);font-size:10px;color:var(--ink3)}\n.nai-s-market{display:flex;flex-direction:column;gap:8px}\n.nai-s-market-tabs{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-market-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:4px;max-height:260px;overflow-y:auto;padding:1px}\n.nai-s-tag{display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:5px 7px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--paper);color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0}\n.nai-s-tag:hover{background:var(--hover)}\n.nai-s-tag[aria-pressed=\"true\"]{border-color:var(--ink);background:color-mix(in srgb,var(--ink) 6%,var(--paper))}\n.nai-s-tag:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-tag>b{font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-tag>i{font-style:normal;font-family:var(--mono);font-size:10.5px;color:var(--ink3);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-seed{display:inline-flex;align-items:center;gap:2px}\n.nai-s-seed>input{width:96px;height:28px}\n.nai-s-chars{display:flex;flex-direction:column;gap:6px}\n.nai-s-cgroup{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}\n.nai-s-cgroup-head{display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--wash)}\n.nai-s-cgroup-head>strong{flex:1;min-width:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cgroup[data-off=\"1\"] .nai-s-char{opacity:.55}\n.nai-s-char{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-top:1px solid var(--line-soft)}\n.nai-s-char-head{display:flex;align-items:baseline;gap:8px}\n.nai-s-char-head>strong{flex:1;min-width:0;font-size:13px;word-break:break-word}\n.nai-s-char-keys{font-size:11.5px;color:var(--ink3);word-break:break-word}\n.nai-s-char-dna{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-family:var(--mono);font-size:11.5px;color:var(--ink2);word-break:break-word}\n.nai-s-char-acts{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-char[data-picked=\"1\"]{background:color-mix(in srgb,var(--ink) 4%,transparent)}\n.nai-s-editor{display:flex;flex-direction:column;gap:9px;padding:12px;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--paper);box-shadow:0 6px 22px rgba(0,0,0,.06)}\n.nai-s-editor-title{display:flex;align-items:center;gap:8px;font-weight:600}\n.nai-s-varrow{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,2fr) auto;gap:6px;align-items:start}\n.nai-s-drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:120px;padding:14px;border:1.5px dashed var(--line-strong);border-radius:var(--r-md);background:var(--wash);color:var(--ink3);font-size:12.5px;text-align:center;cursor:pointer}\n.nai-s-drop:hover,.nai-s-drop[data-drop=\"1\"]{border-color:var(--ink);color:var(--ink)}\n.nai-s-drop:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-drop>img{max-width:100%;max-height:220px;border-radius:8px;object-fit:contain}\n.nai-s-artedit{display:flex;flex-direction:column;gap:8px;padding:10px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-badge{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:9px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn);font-size:10.5px;font-weight:600}\n.nai-s-viewer{position:fixed;inset:0;width:100%;height:100dvh;z-index:2147483200;display:grid;place-items:center;padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));background:rgba(8,9,11,.52);backdrop-filter:blur(7px);color:#f3f4f6;--ink:#f3f4f6;--ink2:#d1d5db;--ink3:#9ca3af;--paper:rgba(32,33,36,.92);--wash:rgba(255,255,255,.06);--line:rgba(255,255,255,.16);--line-strong:rgba(255,255,255,.28);--hover:rgba(255,255,255,.08);--press:rgba(255,255,255,.14);opacity:0;transition:opacity .16s ease}\n.nai-s-viewer.is-open{opacity:1}\n.nai-s-viewer.is-closing{opacity:0;transition-duration:.12s}\n.nai-s-viewer-panel{display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;width:min(94vw,980px);height:min(88dvh,760px);max-height:100%;overflow:hidden;border-radius:16px;background:#111318;box-shadow:0 28px 80px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.08);transform:scale(.97) translateY(6px);transition:transform .2s cubic-bezier(.16,1,.3,1)}\n.nai-s-viewer.is-open .nai-s-viewer-panel{transform:none}\n.nai-s-viewer.is-closing .nai-s-viewer-panel{transform:scale(.98);transition-duration:.12s}\n.nai-s-viewer-head{display:flex;align-items:center;gap:12px;padding:10px 10px 10px 14px;border-bottom:1px solid rgba(255,255,255,.1)}\n.nai-s-viewer-headtext{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}\n.nai-s-viewer-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:600}\n.nai-s-viewer-detail{color:#9ca3af;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-viewer-close{flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px 0 10px;border:1px solid rgba(255,255,255,.24);border-radius:999px;background:rgba(255,255,255,.1);color:#fff;font:inherit;font-size:12.5px;cursor:pointer;transition:background .14s,border-color .14s,transform .1s}\n.nai-s-viewer-close:hover{background:rgba(255,255,255,.2);border-color:rgba(255,255,255,.4)}\n.nai-s-viewer-close:active{transform:scale(.96)}\n.nai-s-viewer-close:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-close-x{font-size:13px;line-height:1}\n.nai-s-viewer-stage{position:relative;display:flex;align-items:center;justify-content:center;min-height:0;padding:14px 52px;overflow:hidden;cursor:zoom-in;background:#0c0e12}\n.nai-s-viewer-stage[data-zoomed=\"1\"]{cursor:zoom-out}\n.nai-s-viewer-frame{width:100%;height:100%;display:flex;align-items:center;justify-content:center;transform-origin:center;transition:transform .22s cubic-bezier(.16,1,.3,1);will-change:transform}\n.nai-s-viewer-frame>img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;box-shadow:0 12px 40px rgba(0,0,0,.5);background:repeating-conic-gradient(#2a2b2f 0% 25%,#212226 0% 50%) 50%/16px 16px;-webkit-user-select:none;user-select:none;animation:nai-fade .24s ease both}\n.nai-s-viewer-nav{position:absolute;top:50%;transform:translateY(-50%);width:38px;height:56px;border:0;border-radius:9px;background:rgba(255,255,255,.08);color:#fff;font-size:26px;line-height:1;cursor:pointer;opacity:0;transition:opacity .16s,background .16s}\n.nai-s-viewer-stage:hover .nai-s-viewer-nav,.nai-s-viewer-nav:focus-visible{opacity:1}\n.nai-s-viewer-nav[data-dir=\"prev\"]{left:8px}\n.nai-s-viewer-nav[data-dir=\"next\"]{right:8px}\n.nai-s-viewer-nav:hover:not(:disabled){background:rgba(255,255,255,.18)}\n.nai-s-viewer-nav:disabled{opacity:0;cursor:default}\n.nai-s-viewer-nav:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-strip{display:flex;gap:6px;overflow-x:auto;padding:8px 12px;background:rgba(255,255,255,.03);border-top:1px solid rgba(255,255,255,.08);scrollbar-width:thin;scroll-behavior:smooth}\n.nai-s-viewer-cell{flex:none;width:42px;height:56px;padding:0;overflow:hidden;border:0;border-radius:6px;background:rgba(255,255,255,.06);cursor:pointer;opacity:.5;transition:opacity .15s,box-shadow .15s,transform .15s}\n.nai-s-viewer-cell>img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-viewer-cell:hover{opacity:.85}\n.nai-s-viewer-cell[aria-selected=\"true\"]{opacity:1;box-shadow:0 0 0 2px #fff;transform:translateY(-2px)}\n.nai-s-viewer-cell:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 12px;max-height:38dvh;overflow-y:auto;background:rgba(255,255,255,.04);border-top:1px solid rgba(255,255,255,.08)}\n.nai-s-viewer-acts{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-viewer-acts [hidden]{display:none!important}\n.nai-s-viewer .nai-s-btn{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);color:#f3f4f6;text-decoration:none}\n.nai-s-viewer .nai-s-btn:hover:not(:disabled){background:rgba(255,255,255,.16)}\n.nai-s-viewer .nai-s-btn[data-kind=\"danger\"]{color:#ffb4ae;border-color:rgba(255,120,110,.4)}\n@media (max-width:720px){.nai-s-viewer{padding:max(6px,env(safe-area-inset-top)) 6px max(6px,env(safe-area-inset-bottom))}.nai-s-viewer-panel{width:100%;height:min(96dvh,100%);border-radius:12px}.nai-s-viewer-acts{flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}.nai-s-viewer-stage{padding:8px 34px}.nai-s-viewer-nav{width:30px;height:44px;font-size:20px}.nai-s-viewer-head{padding:8px}.nai-s-viewer-close{padding:0 10px}}\n.nai-s-body{container-type:inline-size}\n.nai-s-flash-link{flex:none;border:0;background:none;color:inherit;font:inherit;font-size:12px;font-weight:600;text-decoration:underline;text-underline-offset:2px;cursor:pointer;opacity:1!important;padding:0 2px}\n.nai-s-failcard{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--bad) 35%,var(--line));border-radius:var(--r-md);background:color-mix(in srgb,var(--bad) 5%,var(--paper));animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-failcard-head{display:flex;align-items:center;gap:6px;color:var(--bad);font-size:12.5px}\n.nai-s-failcard-msg{margin:0;font-size:12.5px;line-height:1.55;color:var(--ink);white-space:pre-wrap;word-break:break-word}\n.nai-s-failcard-issues{margin:0;padding-left:18px;font-size:12px;color:var(--ink2)}\n.nai-s-failcard-raw>summary{cursor:pointer;font-size:12px;color:var(--ink2)}\n.nai-s-logjson{max-height:280px;margin:6px 0;padding:8px 10px;overflow:auto;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word}\n.nai-s-loglist{display:flex;flex-direction:column;max-height:min(52vh,460px);overflow-y:auto;border:1px solid var(--line-soft);border-radius:var(--r-sm)}\n.nai-s-logrow{border-bottom:1px solid var(--line-soft)}\n.nai-s-logrow:last-child{border-bottom:0}\n.nai-s-logrow-head{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px;align-items:baseline;width:100%;padding:6px 9px;border:0;background:none;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}\n.nai-s-logrow-head:hover{background:var(--hover)}\n.nai-s-logrow-head:focus-visible{outline:none;box-shadow:inset var(--focus)}\n.nai-s-logrow-time{color:var(--ink3);font-size:10.5px}\n.nai-s-logrow-event{padding:0 6px;border-radius:6px;background:var(--wash);color:var(--ink2);font-size:11px;white-space:nowrap}\n.nai-s-logrow-sum{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}\n.nai-s-logrow[data-level=\"warn\"] .nai-s-logrow-event{background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}\n.nai-s-logrow[data-level=\"error\"] .nai-s-logrow-event{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}\n.nai-s-logrow[data-open=\"1\"]{background:var(--wash)}\n.nai-s-logrow[data-open=\"1\"] .nai-s-logrow-sum{white-space:normal}\n.nai-s-logrow-body{padding:0 9px 8px}\n.nai-s-flash[data-tone=\"busy\"]{background:var(--wash);color:var(--ink2)}\n.nai-s-flash[data-tone=\"busy\"]>button{opacity:1;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink)}\n.nai-s-write-bar>select.nai-s-write-char{width:auto;max-width:42%;height:24px;padding:0 6px;font-size:12px}\n.nai-s-balance{display:flex;flex-direction:column;gap:5px;padding-top:4px;border-top:1px solid var(--line-soft)}\n.nai-s-balance-row{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px;align-items:center;font-size:12px}\n.nai-s-balance-row>.nai-s-mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink2)}\n.nai-s-balance-key{color:var(--ink2)}\n.nai-s-gal-tile{padding:0;font:inherit;color:inherit;cursor:pointer}\n.nai-s-gal-tile[aria-pressed=\"true\"]{box-shadow:0 0 0 2px var(--ink)}\n.nai-s-gal-tile:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-gal-check{position:absolute;top:5px;left:5px;display:flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;border:1px solid var(--line-strong);background:color-mix(in srgb,var(--paper) 85%,transparent);font-size:11px}\n.nai-s-gal-check[data-on=\"1\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}\n.nai-s-char-thumb{flex:none;display:block;width:40px;height:54px;padding:0;overflow:hidden;border:0;border-radius:6px;background:var(--wash);cursor:zoom-in;align-self:center;transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s}\n.nai-s-char-thumb img{width:100%;height:100%;object-fit:cover;display:block}\n.nai-s-char-thumb:hover{transform:translateY(-1px) scale(1.03);box-shadow:0 6px 16px rgba(0,0,0,.16)}\n.nai-s-char-thumb:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-cover{display:flex;flex-direction:column;gap:0;overflow:hidden;border-radius:var(--r-md);background:var(--paper);box-shadow:0 0 0 1px var(--line)}\n.nai-s-cover-art{position:relative;display:block;width:100%;aspect-ratio:16/10;max-height:min(38vh,300px);padding:0;border:0;background:var(--wash);cursor:zoom-in;overflow:hidden}\n.nai-s-cover-art>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 28%;animation:nai-fade .3s ease both}\n.nai-s-cover-art>.nai-s-swatch{position:absolute;inset:0;font-size:13px}\n.nai-s-cover-scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(6,7,9,.88),rgba(6,7,9,.42) 46%,rgba(6,7,9,0));pointer-events:none}\n.nai-s-cover-text{position:absolute;left:10px;right:10px;bottom:8px;display:flex;flex-direction:column;gap:1px;color:#fff;text-align:left;pointer-events:none}\n.nai-s-cover-title{font-size:13px;font-weight:600;line-height:1.3;text-shadow:0 1px 3px rgba(0,0,0,.55);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}\n.nai-s-cover-sub{font-size:11px;color:rgba(255,255,255,.78);font-family:var(--mono);letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cover-zoom{position:absolute;top:8px;right:8px;display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:rgba(10,12,16,.5);backdrop-filter:blur(6px);color:#fff;font-size:12px;opacity:0;transition:opacity .15s}\n.nai-s-cover-art:hover .nai-s-cover-zoom,.nai-s-cover-art:focus-visible .nai-s-cover-zoom{opacity:1}\n.nai-s-cover-art:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #fff}\n.nai-s-cover-body{display:flex;flex-direction:column;gap:6px;padding:8px}\n.nai-s-nav>.nai-s-tab{padding-left:2px;padding-right:2px}\n.nai-s-style{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden}\n.nai-s-style[data-open=\"1\"]{border-color:var(--line-strong);box-shadow:0 6px 22px rgba(0,0,0,.08)}\n.nai-s-stylebar{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 8px}\n.nai-s-stylebar[data-empty=\"1\"]{background:var(--wash)}\n.nai-s-stylebar-art{flex:none;width:44px;height:58px;padding:0;overflow:hidden;border:0;border-radius:8px;background:var(--wash);cursor:pointer}\n.nai-s-stylebar-art img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-stylebar-art:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-stylebar-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}\n.nai-s-stylebar-label{font-size:11px;color:var(--ink3)}\n.nai-s-stylebar-name{font-weight:600;font-size:13.5px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-stylebar[data-empty=\"1\"] .nai-s-stylebar-name{font-weight:500;color:var(--ink2)}\n.nai-s-stylebar-tags{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3);font-size:11px}\n.nai-s-stylebar-acts{flex:none;display:flex;gap:4px;align-items:center}\n.nai-s-stylepick{display:flex;flex-direction:column;gap:8px;padding:10px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-styles{display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:9px;max-height:min(56vh,560px);overflow-y:auto;padding:2px}\n.nai-s-stylecard{position:relative;aspect-ratio:3/4;overflow:hidden;border-radius:var(--r-md);background:var(--wash);box-shadow:0 0 0 1px var(--line-soft);animation:nai-card-in .26s cubic-bezier(.16,1,.3,1) both}\n.nai-s-stylecard-pick{position:absolute;inset:0;display:block;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}\n.nai-s-stylecard-art{position:absolute;inset:0;overflow:hidden}\n.nai-s-stylecard-art img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .38s cubic-bezier(.16,1,.3,1);animation:nai-fade .3s ease both}\n.nai-s-stylecard-art>.nai-s-swatch{position:absolute;inset:0;font-size:22px}\n.nai-s-stylecard:hover .nai-s-stylecard-art img{transform:scale(1.07)}\n.nai-s-stylecard-scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(6,7,9,.9),rgba(6,7,9,.4) 44%,rgba(6,7,9,0));pointer-events:none}\n.nai-s-stylecard-text{position:absolute;left:9px;right:9px;bottom:8px;display:flex;flex-direction:column;gap:1px;color:#fff;pointer-events:none}\n.nai-s-stylecard-name{font-size:12px;font-weight:600;line-height:1.3;word-break:break-all;text-shadow:0 1px 3px rgba(0,0,0,.55);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.nai-s-stylecard-meta{font-family:var(--mono);font-size:10.5px;color:rgba(255,255,255,.72);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-stylecard[data-selected=\"1\"]{box-shadow:0 0 0 2px var(--ink)}\n.nai-s-stylecard[data-selected=\"1\"] .nai-s-stylecard-name{color:#fff}\n.nai-s-stylecard-pick:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #fff}\n.nai-s-stylecard-eye{position:absolute;top:7px;right:7px;display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:50%;background:rgba(10,12,16,.52);backdrop-filter:blur(6px);color:#fff;font-size:12px;line-height:1;cursor:zoom-in;opacity:0;transform:scale(.88);transition:opacity .15s,transform .15s,background .15s}\n.nai-s-stylecard:hover .nai-s-stylecard-eye,.nai-s-stylecard-eye:focus-visible{opacity:1;transform:none}\n.nai-s-stylecard-eye:hover{background:rgba(10,12,16,.78)}\n.nai-s-stylecard-eye:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n@media (hover:none){.nai-s-stylecard-eye{opacity:1;transform:none}.nai-s-stylecard-eye{position:absolute}}\n.nai-s-swatch{display:flex;align-items:center;justify-content:center;width:100%;height:100%;padding:0 4px;text-align:center;line-height:1.25;word-break:break-all;background:hsl(var(--hue,220) 45% 88%);color:hsl(var(--hue,220) 35% 32%);font-size:14px;font-weight:600;letter-spacing:.02em}\nbody[data-ds-dark-theme] .nai-s-swatch{background:hsl(var(--hue,220) 22% 26%);color:hsl(var(--hue,220) 45% 82%)}\n.nai-s-swatch[data-blank=\"1\"]{background:var(--paper);color:var(--ink4);font-weight:400}\n.nai-s-current .nai-s-swatch{flex:none;width:44px;height:62px;border-radius:6px}\n.nai-s-artist .nai-s-swatch{flex:none;width:34px;height:48px;border-radius:4px;font-size:12px}\n.nai-s-btn{will-change:auto}\n.nai-s-btn:active:not(:disabled){transform:scale(.972)}\n.nai-s-btn{transition:background .12s,border-color .12s,opacity .12s,transform .1s ease}\n.nai-s-tab[aria-selected=\"true\"]::after{animation:nai-tab-in .22s cubic-bezier(.16,1,.3,1) both}\n.nai-s-pane:not([hidden]){animation:nai-fade .18s ease both}\n.nai-s-flash{animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-flash[data-tone=\"busy\"]{position:relative;padding-left:22px}\n.nai-s-flash[data-tone=\"busy\"]::before{content:\"\";position:absolute;left:9px;top:50%;width:7px;height:7px;margin-top:-3.5px;border-radius:50%;background:var(--ink);animation:nai-pulse 1.3s ease-in-out infinite}\n.nai-s-stylepick,.nai-s-editor{animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-char{animation:nai-card-in .26s cubic-bezier(.16,1,.3,1) both}\n.nai-s-cgroup{animation:nai-fade .22s ease both}\n.nai-s-shot,.nai-s-gal-tile{transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s}\n.nai-s-shot:hover{transform:translateY(-1px);box-shadow:0 6px 18px rgba(0,0,0,.14)}\n.nai-s-shot img,.nai-s-charref-art img,.nai-s-char-thumb img{animation:nai-fade .3s ease both}\n.nai-s-balance-row{animation:nai-fade .24s ease both}\n@keyframes nai-fade{from{opacity:0}to{opacity:1}}\n@keyframes nai-rise-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}\n@keyframes nai-card-in{from{opacity:0;transform:translateY(6px) scale(.985)}to{opacity:1;transform:none}}\n@keyframes nai-tab-in{from{opacity:0;transform:scaleX(.25)}to{opacity:1;transform:none}}\n@keyframes nai-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.82)}}\n@keyframes nai-step-next{from{opacity:0;transform:translateX(26px)}to{opacity:1;transform:none}}\n@keyframes nai-step-prev{from{opacity:0;transform:translateX(-26px)}to{opacity:1;transform:none}}\n@media (prefers-reduced-motion:reduce){\n.nai-s *,.nai-s *::before,.nai-s *::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}\n.nai-s-viewer-nav{opacity:1!important}\n.nai-s-flash[data-tone=\"busy\"]::before{animation:nai-pulse 1.8s ease-in-out infinite!important;animation-duration:1.8s!important;animation-iteration-count:infinite!important}\n}\n\n/* ============================================================================\n   Desktop Studio Upgrades (Option B + Option C + About & Auto-Update)\n   Strictly aligned with DESIGN.md: 8px rhythm, 1px borders, monochrome chrome,\n   status-only semantic colors, dark-first + light-isomorphic tokens.\n   ============================================================================ */\n\n/* Shell layout: narrow sidebar keeps top tabs; wide plugin page (>=1100px) uses left icon rail */\n.nai-s-shell{display:flex;flex-direction:column;flex:1;min-height:0}\n.nai-s-rail{display:none}\n.nai-s-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}\n.nai-s-status-bar{display:flex;align-items:center;gap:6px;padding:6px 10px 2px 14px}\n.nai-s-status-bar .nai-s-status{padding:4px 0;flex:1;min-width:0}\n.nai-s-cmd-trigger{flex:none;display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font:inherit;font-size:11.5px;cursor:pointer;transition:border-color .12s,color .12s}\n.nai-s-cmd-trigger:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-kbd{display:inline-flex;align-items:center;height:18px;padding:0 5px;border:1px solid var(--line);border-radius:4px;background:var(--paper);color:var(--ink3);font-family:var(--mono);font-size:10px;line-height:1}\n.nai-s-tab-inner{display:inline-flex;align-items:center;justify-content:center;gap:5px;position:relative}\n.nai-s-tab-dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}\n.nai-s-tab-dot[data-ready=\"1\"]{background:var(--ok)}\n\n@media (min-width:1100px){\n  .nai-s-page{max-width:min(1480px,96vw)}\n  .nai-s-page .nai-s-shell{flex-direction:row}\n  .nai-s-page .nai-s-nav{display:none}\n  .nai-s-page .nai-s-rail{display:flex;flex-direction:column;flex:none;width:168px;padding:12px 8px;gap:4px;border-right:1px solid var(--line-soft);background:var(--wash)}\n  .nai-s-rail-btn{display:flex;align-items:center;gap:9px;width:100%;height:34px;padding:0 10px;border:1px solid transparent;border-radius:var(--r-sm);background:none;color:var(--ink2);font:inherit;font-size:13px;text-align:left;cursor:pointer;transition:background .12s,color .12s,border-color .12s}\n  .nai-s-rail-btn:hover{background:var(--hover);color:var(--ink)}\n  .nai-s-rail-btn[aria-selected=\"true\"]{background:var(--paper);border-color:var(--line);color:var(--ink);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent)}\n  .nai-s-rail-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n  .nai-s-rail-foot{margin-top:auto;padding-top:8px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:6px}\n  .nai-s-rail-ver{padding:0 10px;font-family:var(--mono);font-size:11px;color:var(--ink3);display:flex;align-items:center;gap:6px}\n}\n\n/* Split-pane desktop studio grids (>= 920px inside plugin page) */\n.nai-s-split{display:flex;flex-direction:column;gap:12px}\n.nai-s-split-left,.nai-s-split-right{display:flex;flex-direction:column;gap:12px;min-width:0}\n@media (min-width:920px){\n  .nai-s-page .nai-s-split-create{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(320px,.9fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-create>.nai-s-split-right{position:sticky;top:0}\n  .nai-s-page .nai-s-split-edit{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-edit>.nai-s-split-right{position:sticky;top:0}\n  .nai-s-page .nai-s-split-gallery{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(300px,.85fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-gallery>.nai-s-split-right{position:sticky;top:0}\n}\n\n/* VirtualGrid */\n.nai-s-vgrid{display:grid;align-content:start}\n.nai-s-vgrid .nai-s-shot{aspect-ratio:2/3}\n.nai-s-vgrid-scroll{scrollbar-width:thin}\n\n/* Unified DESIGN.md Picker Modals */\n.nai-s-modal-backdrop{position:fixed;inset:0;z-index:2147483000;background:rgba(8,9,11,.46);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:24px;animation:nai-fade .14s ease both}\n.nai-s-modal{width:min(800px,94vw);max-height:80vh;display:flex;flex-direction:column;overflow:hidden;border-radius:var(--r-md);border:1px solid var(--line);background:var(--paper);color:var(--ink);box-shadow:0 16px 48px rgba(0,0,0,.28);animation:nai-rise-in .16s ease both}\n.nai-s-modal-head{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-modal-grid{padding:12px;overflow-y:auto;flex:1 1 auto;min-height:0;display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(132px,1fr))}\n.nai-s-modal-card{padding:6px;cursor:pointer;text-align:left;border-radius:var(--r-sm);border:1px solid var(--line);background:var(--paper);color:var(--ink);transition:border-color .12s,background .12s}\n.nai-s-modal-card:hover{background:var(--hover);border-color:var(--line-strong)}\n.nai-s-modal-card[data-selected=\"1\"]{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}\n.nai-s-modal-card>img{display:block;width:100%;height:120px;object-fit:contain;border-radius:4px;background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-modal-card-name{margin-top:6px;font-size:11px;color:var(--ink3);word-break:break-all;line-height:1.35}\n\n/* Toast Stack */\n.nai-s-toasts{position:fixed;right:16px;bottom:16px;z-index:2147483300;display:flex;flex-direction:column;gap:8px;max-width:min(360px,calc(100vw - 32px));pointer-events:none}\n.nai-s-toast{pointer-events:auto;display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.16);animation:nai-rise-in .16s ease both}\n.nai-s-toast-msg{flex:1;min-width:0;word-break:break-word}\n.nai-s-toast-x{flex:none;border:0;background:none;color:var(--ink3);font:inherit;cursor:pointer;padding:0 2px}\n.nai-s-toast-x:hover{color:var(--ink)}\n\n/* Command Palette (Ctrl+K) */\n.nai-s-cmdk-backdrop{position:fixed;inset:0;z-index:2147483250;background:rgba(8,9,11,.46);backdrop-filter:blur(4px);display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;animation:nai-fade .12s ease both}\n.nai-s-cmdk{width:min(540px,94vw);max-height:66vh;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--paper);color:var(--ink);box-shadow:0 20px 60px rgba(0,0,0,.32);animation:nai-rise-in .14s ease both}\n.nai-s-cmdk-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line-soft)}\n.nai-s-cmdk-input{flex:1;min-width:0;border:0;outline:none;background:none;color:var(--ink);font:inherit;font-size:13.5px}\n.nai-s-cmdk-list{flex:1;min-height:0;overflow-y:auto;padding:6px}\n.nai-s-cmdk-empty{padding:24px 12px;text-align:center;color:var(--ink3);font-size:12px}\n.nai-s-cmdk-item{display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;border:0;border-radius:var(--r-sm);background:none;color:var(--ink);font:inherit;font-size:12.5px;text-align:left;cursor:pointer}\n.nai-s-cmdk-item[aria-selected=\"true\"]{background:var(--hover)}\n.nai-s-cmdk-group{flex:none;min-width:52px;font-size:11px;color:var(--ink3)}\n.nai-s-cmdk-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cmdk-hint{flex:none;color:var(--ink3);font-size:11px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cmdk-foot{display:flex;align-items:center;gap:6px;padding:6px 12px;border-top:1px solid var(--line-soft);background:var(--wash);color:var(--ink3);font-size:11px}\n\n/* Prompt Token & Weight Bar */\n.nai-s-tokenbar{display:flex;flex-direction:column;gap:6px;padding:6px 8px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-tokenbar-row{display:flex;align-items:center;gap:6px}\n.nai-s-tokenbar-acts{display:inline-flex;align-items:center;gap:2px}\n.nai-s-tokenbar-pills{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-wchip{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;border:1px solid var(--line);background:var(--paper);color:var(--ink2);font-size:10.5px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-wchip[data-neg=\"1\"]{border-color:color-mix(in srgb,var(--warn) 40%,var(--line));color:var(--warn)}\n.nai-s-wchip[data-kind=\"char\"]{border-color:var(--ink3);color:var(--ink)}\n\n/* Inpaint Canvas Zoom & Brush Cursor */\n.nai-s-canvas-viewport{overflow:auto;max-height:min(62vh,640px);border:1px solid var(--line);border-radius:var(--r-md);background:var(--wash);padding:8px;display:flex;justify-content:center}\n.nai-s-canvas-viewport .nai-s-canvas{border:0;flex:none;transform-origin:top center;transition:transform .14s ease}\n.nai-s-brush-ring{position:absolute;pointer-events:none;border-radius:50%;border:1.5px solid #ff3b30;box-shadow:0 0 0 1px rgba(255,255,255,.7);transform:translate(-50%,-50%);z-index:2}\n.nai-s-brush-ring[data-erase=\"1\"]{border-style:dashed;border-color:var(--ink)}\n\n/* Before / After Compare Slider */\n.nai-s-compare{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-compare-head{display:flex;align-items:center;gap:8px;font-size:12px}\n.nai-s-compare-stage{position:relative;overflow:hidden;border-radius:var(--r-sm);border:1px solid var(--line-soft);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px;cursor:ew-resize;user-select:none;touch-action:none;max-height:min(52vh,520px);display:flex;align-items:center;justify-content:center}\n.nai-s-compare-stage:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-compare-img{display:block;width:100%;max-height:min(52vh,520px);object-fit:contain;pointer-events:none}\n.nai-s-compare-clip{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}\n.nai-s-compare-divider{position:absolute;top:0;bottom:0;width:1.5px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.45);transform:translateX(-50%);pointer-events:none}\n.nai-s-compare-handle{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:var(--primary);color:var(--on-primary);border:1.5px solid #fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35)}\n.nai-s-compare-tag{position:absolute;bottom:8px;padding:2px 7px;border-radius:4px;background:rgba(12,14,18,.72);color:#fff;font-size:11px;pointer-events:none}\n.nai-s-compare-tag[data-side=\"before\"]{left:8px}\n.nai-s-compare-tag[data-side=\"after\"]{right:8px}\n\n/* Session Timeline */\n.nai-s-timeline{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-timeline-head{display:flex;align-items:center;gap:6px;font-size:12px}\n.nai-s-timeline-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto}\n.nai-s-tl-item{display:flex;align-items:center;gap:8px;padding:6px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-tl-thumb{flex:none;width:36px;height:48px;padding:0;border:0;border-radius:4px;overflow:hidden;cursor:pointer;background:var(--paper)}\n.nai-s-tl-thumb>img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-tl-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}\n.nai-s-tl-meta{font-size:10.5px;color:var(--ink3);display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nai-s-tl-diff{padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}\n.nai-s-tl-prompt{font-size:11.5px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)}\n\n/* Inline Gallery Inspector (Wide Desktop) */\n.nai-s-inspector{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-inspector-art{position:relative;border-radius:var(--r-sm);overflow:hidden;background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px;cursor:zoom-in}\n.nai-s-inspector-art>img{display:block;width:100%;max-height:min(48vh,460px);object-fit:contain}\n.nai-s-inspector-zoom{position:absolute;top:8px;right:8px;width:28px;height:28px;border:0;border-radius:50%;background:rgba(10,12,16,.58);color:#fff;font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center}\n.nai-s-inspector-name{font-size:12px;font-weight:600;word-break:break-all}\n.nai-s-gal-tile[data-inspected=\"1\"]{box-shadow:0 0 0 2px var(--ink)}\n@media (max-width:919px){\n  .nai-s-gallery-inspector-col{display:none}\n}\n\n/* About & Auto-Update Tab */\n.nai-s-about{max-width:760px}\n.nai-s-about-card{display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent)}\n.nai-s-about-hero{display:flex;flex-direction:column;gap:4px}\n.nai-s-about-title-wrap{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-about-name{font-size:15px;font-weight:600;letter-spacing:-.01em}\n.nai-s-about-kv{display:grid;grid-template-columns:88px minmax(0,1fr);gap:6px 12px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft)}\n.nai-s-progress{display:flex;flex-direction:column;gap:6px}\n.nai-s-progress-track{height:6px;border-radius:3px;background:var(--wash);overflow:hidden;border:1px solid var(--line-soft)}\n.nai-s-progress-bar{height:100%;background:var(--primary);border-radius:3px;transition:width .2s ease}\n.nai-s-progress-bar[data-indeterminate=\"1\"]{animation:nai-pulse 1.3s ease-in-out infinite}\n.nai-s-release-notes{margin:0;max-height:240px;overflow:auto;padding:8px 10px;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}\n\n\n/* ---- v1.0.2: Virtual folders, Danbooru online tags, Precise Reference & inline char editor ---- */\n.nai-s-folderbar {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.nai-s-chip-add {\n  border-style: dashed;\n  color: var(--ink3);\n}\n.nai-s-artist-wrap {\n  display: flex;\n  align-items: stretch;\n  gap: 4px;\n}\n.nai-s-artist-wrap > .nai-s-artist {\n  flex: 1;\n  min-width: 0;\n}\n.nai-s-artist-folder-sel {\n  width: 82px;\n  min-width: 64px;\n  font-size: 11px;\n  padding: 2px 4px;\n  border-radius: 6px;\n}\n.nai-s-char-inline-edit {\n  margin-top: 8px;\n  border-left: 2px solid var(--accent, var(--ink));\n}\n.nai-s-pref-row {\n  display: flex;\n  gap: 10px;\n  padding: 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg2);\n}\n.nai-s-pref-thumb {\n  width: 64px;\n  height: 86px;\n  object-fit: cover;\n  border-radius: 6px;\n  border: 1px solid var(--line);\n  flex-shrink: 0;\n  background: var(--bg);\n}\n.nai-s-pref-body {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n.nai-s-pref-name {\n  font-size: 12px;\n  font-weight: 600;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-pref-picker {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));\n  gap: 6px;\n  max-height: 200px;\n  overflow-y: auto;\n  padding: 6px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg);\n}\n.nai-s-pref-pick {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 3px;\n  padding: 3px;\n  border: 1px solid var(--line);\n  border-radius: 6px;\n  background: var(--bg2);\n  color: var(--ink);\n  cursor: pointer;\n  font-size: 11px;\n}\n.nai-s-pref-pick:hover {\n  border-color: var(--ink3);\n}\n.nai-s-pref-pick img {\n  width: 100%;\n  height: 68px;\n  object-fit: cover;\n  border-radius: 4px;\n}\n.nai-s-pref-pick span {\n  width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  text-align: center;\n}\n.nai-s-db-count {\n  font-size: 10px;\n  color: var(--ink3);\n  margin-left: 4px;\n}\n\n\n/* ---- v1.0.3: Visual aspect-ratio icon picker, top sampling strip & saved precise-ref presets ---- */\n.nai-s-sampling-dock {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 10px 12px;\n  border: 1px solid var(--line);\n  border-radius: 10px;\n  background: var(--bg2);\n}\n.nai-s-sampling-dock-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  cursor: pointer;\n  user-select: none;\n}\n.nai-s-sampling-dock-title {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--ink);\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n}\n.nai-s-sampling-dock-meta {\n  flex: 1;\n  min-width: 0;\n  text-align: right;\n  font-size: 11px;\n  color: var(--ink3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-ratios {\n  display: grid;\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n  gap: 8px;\n}\n.nai-s-ratio-btn {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 10px;\n  border: 1px solid var(--line);\n  border-radius: 9px;\n  background: var(--bg);\n  color: var(--ink2);\n  cursor: pointer;\n  text-align: left;\n  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 120ms ease;\n}\n.nai-s-ratio-btn:hover {\n  border-color: var(--ink3);\n  color: var(--ink);\n}\n.nai-s-ratio-btn:active {\n  transform: scale(0.985);\n}\n.nai-s-ratio-btn[aria-pressed='true'] {\n  border-color: var(--ink);\n  background: var(--bg2);\n  color: var(--ink);\n  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--ink);\n}\n.nai-s-ratio-icon {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex-shrink: 0;\n  width: 26px;\n  height: 26px;\n  border-radius: 6px;\n  background: color-mix(in srgb, var(--ink) 5%, transparent);\n}\n.nai-s-ratio-btn[aria-pressed='true'] .nai-s-ratio-icon {\n  background: color-mix(in srgb, var(--ink) 11%, transparent);\n}\n.nai-s-ratio-meta {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  gap: 1px;\n}\n.nai-s-ratio-title {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  font-size: 12px;\n  font-weight: 600;\n  line-height: 1.2;\n}\n.nai-s-ratio-tag {\n  font-size: 10px;\n  font-weight: 500;\n  padding: 1px 4px;\n  border-radius: 4px;\n  background: color-mix(in srgb, var(--ink) 7%, transparent);\n  color: var(--ink3);\n}\n.nai-s-ratio-btn[aria-pressed='true'] .nai-s-ratio-tag {\n  background: var(--ink);\n  color: var(--bg);\n}\n.nai-s-ratio-dim {\n  font-size: 10.5px;\n  color: var(--ink3);\n  line-height: 1.2;\n  white-space: nowrap;\n}\n.nai-s-ratios-compact .nai-s-ratio-btn {\n  padding: 6px 8px;\n  gap: 6px;\n}\n.nai-s-ratios-compact .nai-s-ratio-icon {\n  width: 22px;\n  height: 22px;\n}\n.nai-s-sampling-dock-body {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding-top: 8px;\n  border-top: 1px solid var(--line);\n}\n.nai-s-pref-box {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 8px 10px;\n  border-top: 1px solid var(--line);\n  background: color-mix(in srgb, var(--ink) 2%, transparent);\n}\n.nai-s-pref-pick-wrap {\n  position: relative;\n  display: flex;\n}\n.nai-s-pref-pick-wrap > .nai-s-pref-pick {\n  width: 100%;\n}\n.nai-s-pref-pick-del {\n  position: absolute;\n  top: 2px;\n  right: 2px;\n  width: 18px;\n  height: 18px;\n  border-radius: 99px;\n  border: none;\n  background: rgba(0, 0, 0, 0.62);\n  color: #fff;\n  font-size: 12px;\n  line-height: 1;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n}\n.nai-s-pref-pick-del:hover {\n  background: var(--bad, #d33);\n}\n"
     }
     __modules["./tabs/about.js"] = function(require, exports, module) {
       /**

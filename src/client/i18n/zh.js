@@ -699,5 +699,18 @@ module.exports = {
       preciseRefStrength: '强度',
       preciseRefFidelity: '保真度',
       preciseRefSameOutfit: '保持原服装 (V5)',
-      preciseRefPill: '精准参考'
+      preciseRefPill: '精准参考',
+      preciseRefSaved: '常用参考',
+      preciseRefSaveBtn: '存为常用',
+      preciseRefSaveHint: '将此参考图与参数保存到本地常用参考夹，方便下次一键复用',
+      preciseRefSavedToast: '已保存到常用精准参考',
+      preciseRefAddedToast: '已加入精准参考',
+      preciseRefCharBtn: '精准参考',
+      preciseRefSharedTitle: '精准参考（与出图页共享）',
+      aspectRatioLabel: '画幅比例',
+      samplingMore: '详细参数',
+      samplingLess: '收起参数',
+      vibeImportFile: '导入 .naiv4vibe',
+      vibeFileLoaded: '已载入 .naiv4vibe 预编码氛围（免重复编码费）',
+      vibeV5Note: 'NovelAI V5 当前尚未开放传统氛围转移，请直接使用上方的精准参考（画风模式）。'
     }
