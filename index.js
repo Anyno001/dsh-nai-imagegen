@@ -98,12 +98,14 @@ import {
   artistById,
   assignArtistFolder,
   coverFileOf,
+  dedupeArtists,
   deleteArtistFolder,
   deleteUserArtist,
   loadArtists,
   saveArtistFolder,
   saveUserArtist,
-  setArtistCover
+  setArtistCover,
+  toggleArtistFavorite
 } from './lib/artist-library.js'
 import { randomUUID } from 'node:crypto'
 
@@ -4421,7 +4423,8 @@ export function apply(ctx) {
           indexPath: config.artistIndex,
           replace: body.replace === true
         })
-        return sendJson(res, 200, result)
+        const deduped = await dedupeArtists(config)
+        return sendJson(res, 200, { ...result, mergedUser: deduped.mergedUser })
       }
       if (method === 'GET' && route === '/artists') {
         const config = await load()
@@ -4430,15 +4433,30 @@ export function apply(ctx) {
         const query = url.searchParams.get('q') ?? ''
         const group = url.searchParams.get('group') ?? ''
         const folder = url.searchParams.get('folder') ?? ''
+        const styleTag = url.searchParams.get('styleTag') ?? ''
+        const favoriteOnly = url.searchParams.get('favorite') === '1' || url.searchParams.get('favorite') === 'true'
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 60))
         return sendJson(res, 200, {
           index: config.artistIndex,
           source: config.artistSource || index.sourceFile || '',
           count: index.entries.length,
+          favoriteCount: index.favoriteCount ?? 0,
+          styleTags: index.styleTags ?? [],
           groups: index.groups,
           folders: index.folders,
-          artists: searchArtists(index, query, limit, group, folder)
+          artists: searchArtists(index, query, limit, group, folder, { styleTag, favoriteOnly })
         })
+      }
+
+      if (method === 'POST' && route === '/artists/favorite') {
+        const body = await readJsonBody(req)
+        const config = await load()
+        return sendJson(res, 200, await toggleArtistFavorite(config, body?.id, body?.favorite))
+      }
+
+      if (method === 'POST' && route === '/artists/dedupe') {
+        const config = await load()
+        return sendJson(res, 200, await dedupeArtists(config))
       }
 
       if (method === 'POST' && route === '/artists/folders/save') {

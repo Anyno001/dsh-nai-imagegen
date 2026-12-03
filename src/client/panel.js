@@ -21,6 +21,8 @@ const { GalleryInspector } = require('./components/gallery-inspector.js')
 const { FolderBar } = require('./components/folder-bar.js')
 const { PreciseRefCard } = require('./components/precise-ref.js')
 const { AspectRatioPicker } = require('./components/aspect-picker.js')
+const { QuotaGauge, QuotaList } = require('./components/quota-gauge.js')
+const { ArtistGallery } = require('./components/artist-gallery.js')
 const { AboutTab } = require('./tabs/about.js')
 
 function NaiPanel(props) {
@@ -108,6 +110,17 @@ function NaiPanel(props) {
   const [doctor, setDoctor] = React.useState(null)
   // ---- artist-string picker (sidebar) ----
   const [artistGroup, setArtistGroup] = React.useState('')
+  const [artistGroupsList, setArtistGroupsList] = React.useState([])
+  const [artistStyleTags, setArtistStyleTags] = React.useState([])
+  const [artistFavCount, setArtistFavCount] = React.useState(0)
+  const [artistStyleTag, setArtistStyleTag] = React.useState('')
+  const [artistFavOnly, setArtistFavOnly] = React.useState(false)
+  const artistStyleTagRef = React.useRef('')
+  artistStyleTagRef.current = artistStyleTag
+  const artistFavOnlyRef = React.useRef(false)
+  artistFavOnlyRef.current = artistFavOnly
+  const [stylePulse, setStylePulse] = React.useState(false)
+  const [freshShotName, setFreshShotName] = React.useState('')
   const [artistFolders, setArtistFolders] = React.useState([])
   const [artistFolder, setArtistFolder] = React.useState('')
   const artistFolderRef = React.useRef('')
@@ -397,7 +410,12 @@ function NaiPanel(props) {
       noteSeed(body)
       if (side) loadBalance()
       recordTimeline(body, prompt)
-      setNotice(`${body.files.length} 张 · 相对消耗 ${body.weight}`)
+      if (body.files?.[0]?.name) {
+        const newestName = body.files[0].name
+        setFreshShotName(newestName)
+        setTimeout(() => setFreshShotName((cur) => (cur === newestName ? '' : cur)), 2000)
+      }
+      setNotice(`${t('renderDoneToast')} · ${body.files.length} 张${Number(body.weight) > 0 ? ` · 相对消耗 ${body.weight}` : ''}`)
       await refresh()
     } catch (err) {
       if (err?.name === 'AbortError') setNotice(t('sideRenderCancelled'))
@@ -870,21 +888,114 @@ function NaiPanel(props) {
   const [newLabel, setNewLabel] = React.useState('')
 
   const artistReqSeq = React.useRef(0)
-  const loadArtists = React.useCallback(async (query, group, folder) => {
+  const loadArtists = React.useCallback(async (query, group, folder, opts = {}) => {
     const seq = (artistReqSeq.current += 1)
     const activeFolder = folder !== undefined ? folder : artistFolderRef.current
+    const activeStyleTagVal = opts.styleTag !== undefined ? opts.styleTag : artistStyleTagRef.current
+    const activeFavVal = opts.favoriteOnly !== undefined ? opts.favoriteOnly : artistFavOnlyRef.current
     try {
       const body = await api(
-        `/artists?limit=1000&q=${encodeURIComponent(query ?? '')}${group ? `&group=${encodeURIComponent(group)}` : ''}${activeFolder ? `&folder=${encodeURIComponent(activeFolder)}` : ''}`
+        `/artists?limit=1000&q=${encodeURIComponent(query ?? '')}${group ? `&group=${encodeURIComponent(group)}` : ''}${activeFolder ? `&folder=${encodeURIComponent(activeFolder)}` : ''}${activeStyleTagVal ? `&styleTag=${encodeURIComponent(activeStyleTagVal)}` : ''}${activeFavVal ? '&favorite=1' : ''}`
       )
       if (seq !== artistReqSeq.current) return
       setArtists(body.artists ?? [])
       setArtistCount(body.count ?? 0)
       if (Array.isArray(body.folders)) setArtistFolders(body.folders)
+      if (Array.isArray(body.groups)) setArtistGroupsList(body.groups)
+      if (Array.isArray(body.styleTags)) setArtistStyleTags(body.styleTags)
+      if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
     } catch (err) {
       if (seq === artistReqSeq.current) setError(err.message)
     }
   }, [])
+
+  const onArtistFilterChange = (next) => {
+    const nextGroup = next.group !== undefined ? next.group : artistGroup
+    const nextStyleTag = next.styleTag !== undefined ? next.styleTag : artistStyleTag
+    const nextFav = next.favoriteOnly !== undefined ? Boolean(next.favoriteOnly) : artistFavOnly
+    setArtistGroup(nextGroup)
+    setArtistStyleTag(nextStyleTag)
+    setArtistFavOnly(nextFav)
+    artistStyleTagRef.current = nextStyleTag
+    artistFavOnlyRef.current = nextFav
+    loadArtists(artistQuery, nextGroup, artistFolderRef.current, { styleTag: nextStyleTag, favoriteOnly: nextFav })
+  }
+
+  const onToggleArtistFavorite = async (id, nextFav) => {
+    setError('')
+    setArtists((list) => list.map((row) => (row.id === id ? { ...row, favorite: nextFav } : row)))
+    setArtistFavCount((c) => Math.max(0, c + (nextFav ? 1 : -1)))
+    try {
+      await api('/artists/favorite', { method: 'POST', body: JSON.stringify({ id, favorite: nextFav }) })
+      await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+    } catch (err) {
+      setError(routeError(err))
+      await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+    }
+  }
+
+  const onDedupeArtists = async () => {
+    setBusy('artist-dedupe')
+    setError('')
+    try {
+      const body = await api('/artists/dedupe', { method: 'POST', body: '{}' })
+      const mergedTotal = Number(body?.removed ?? body?.mergedUser) || 0
+      await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+      await refreshStatus()
+      const msg = mergedTotal > 0 ? `${t('artistDedupeDone')} ${mergedTotal}` : t('artistDedupeClean')
+      setNotice(msg)
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const onGenerateArtistSampleCover = async (row) => {
+    if (!row || !Number.isInteger(row.id) || row.id < 0) return
+    const controller = new AbortController()
+    renderAbort.current = controller
+    setBusy(`artcover:${row.id}`)
+    setError('')
+    setNotice('')
+    const requestId = `ac${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+    const stopProgress = watchRenderProgress(requestId)
+    try {
+      const body = await api('/generate', {
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify({
+          prompt: '1girl, solo, upper body, looking at viewer, gentle smile, simple background, soft lighting',
+          artistId: row.id,
+          width: 832,
+          height: 1216,
+          steps: Math.min(28, Number(status?.steps) || 28),
+          nSamples: 1,
+          requestId
+        })
+      })
+      const fileName = body?.files?.[0]?.name
+      if (fileName) {
+        await api('/artists/user/cover', { method: 'POST', body: JSON.stringify({ id: row.id, from: fileName }) })
+        setFreshShotName(fileName)
+        setTimeout(() => setFreshShotName((cur) => (cur === fileName ? '' : cur)), 2000)
+      }
+      await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+      if (activeStyleId === row.id) {
+        api(`/artist?id=${row.id}`).then((entry) => setStyleDetail(entry)).catch(() => {})
+      }
+      await refresh()
+      loadBalance()
+      setNotice(`${t('artistGenCoverDone')}：${row.name}`)
+    } catch (err) {
+      if (err?.name === 'AbortError') setNotice(t('sideRenderCancelled'))
+      else failWith(err)
+    } finally {
+      stopProgress()
+      renderAbort.current = null
+      setBusy('')
+    }
+  }
 
   const onSaveArtistFolder = async (input) => {
     setBusy('artist-folder')
@@ -986,7 +1097,14 @@ function NaiPanel(props) {
       const patch = { artistId: id }
       await refreshStatus(await api('/config', { method: 'POST', body: JSON.stringify(patch) }))
       const picked = artists.find((row) => row.id === id) ?? (styleDetail?.id === id ? styleDetail : null)
-      setNotice(id < 0 ? t('artistNonePicked') : `${t('artistPicked')}${picked ? `：${picked.name}` : ''}`)
+      setStylePulse(true)
+      setTimeout(() => setStylePulse(false), 500)
+      if (id < 0) {
+        setNotice(t('artistSwitchedOffToast'))
+      } else {
+        const tagSuffix = Array.isArray(picked?.styleTags) && picked.styleTags.length > 0 ? ` · ${picked.styleTags.slice(0, 2).join(' / ')}` : ''
+        setNotice(`${t('artistPicked')}${picked ? `「${picked.name}」${tagSuffix}` : ''}`)
+      }
     } catch (err) {
       setError(err.message)
     } finally {
@@ -1481,7 +1599,7 @@ function NaiPanel(props) {
 
   // ---- batch 3 wiring ----
   /** A render is in flight: the elapsed time ticks and the cancel line shows. */
-  const rendering = busy === 'render' || busy === 'i2i' || busy === 'inpaint' || String(busy).startsWith('charprev:')
+  const rendering = busy === 'render' || busy === 'i2i' || busy === 'inpaint' || String(busy).startsWith('charprev:') || String(busy).startsWith('artcover:')
   React.useEffect(() => {
     if (!rendering) {
       setBusySince(0)
@@ -2392,7 +2510,8 @@ function NaiPanel(props) {
           })
           if (body.detected === 'artist') {
             touchedArtists = true
-            notes.push(`${file.name} → ${t('artist')}「${body.group}」${body.added ?? body.count ?? 0}`)
+            const ow = (Number(body.overwritten) || 0) + (Number(body.mergedUser) || 0)
+            notes.push(`${file.name} → ${t('artist')}「${body.group}」${body.added ?? body.count ?? 0}${ow > 0 ? `（${t('artistOverwrittenNote')} ${ow}）` : ''}`)
           } else if (body.detected === 'character') {
             touchedChars = true
             if (Array.isArray(body.written) && body.written.length > 0) touchedBooks = true
@@ -3143,7 +3262,7 @@ function NaiPanel(props) {
     const shot = (file, hero) =>
       h(
         'div',
-        { key: file.name, className: 'nai-s-shot', 'data-hero': hero ? '1' : undefined },
+        { key: file.name, className: 'nai-s-shot', 'data-hero': hero ? '1' : undefined, 'data-fresh': freshShotName === file.name ? '1' : undefined },
         h(
           'a',
           {
@@ -3272,7 +3391,7 @@ function NaiPanel(props) {
     const styleArea = (where) =>
       h(
         'div',
-        { className: 'nai-s-style', 'data-open': stylePickerOpen && sideNav === where ? '1' : undefined },
+        { className: 'nai-s-style', 'data-open': stylePickerOpen && sideNav === where ? '1' : undefined, 'data-pulse': stylePulse ? '1' : undefined },
         h(
           'div',
           { className: 'nai-s-stylebar', 'data-empty': styleOn ? undefined : '1' },
@@ -3401,86 +3520,31 @@ function NaiPanel(props) {
                 value: artistQuery,
                 onChange: (event) => onArtistQuery(event.target.value)
               }),
-              groupChips(),
-              artistTotal === 0
-                ? h('div', { className: 'nai-s-stack' }, h('p', { className: 'nai-s-hint' }, t('sideArtistEmpty')), h('code', { className: 'nai-s-cmd' }, 'node import-artists.mjs <画师串.json> [更多.json …]'))
-                : h(
-                    'div',
-{ className: 'nai-s-styles', role: 'listbox', 'aria-label': t('sideStyle') },
-                    h(
-                      'div',
-                      { className: 'nai-s-stylecard', 'data-selected': styleOn ? undefined : '1' },
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          role: 'option',
-                          className: 'nai-s-stylecard-pick',
-                          'aria-selected': styleOn ? 'false' : 'true',
-                          disabled: busy === 'artist:-1',
-                          onClick: () => onPickArtist(-1)
-                        },
-                        h('span', { className: 'nai-s-stylecard-art' }, h('span', { className: 'nai-s-swatch', 'data-blank': '1' }, '∅')),
-                        h('span', { className: 'nai-s-stylecard-scrim' }),
-                        h('span', { className: 'nai-s-stylecard-text' }, h('span', { className: 'nai-s-stylecard-name' }, t('sideStyleOff')))
-                      )
-                    ),
-                    artists.map((row, at) =>
-                      h(
-                        'div',
-                        {
-                          key: row.id,
-                          className: 'nai-s-stylecard',
-                          'data-selected': activeStyleId === row.id ? '1' : undefined,
-                          style: { animationDelay: `${Math.min(at, 8) * 22}ms` }
-                        },
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            role: 'option',
-                            className: 'nai-s-stylecard-pick',
-                            title: `${row.name}${row.group ? `\n${row.group}` : ''}`,
-                            'aria-selected': activeStyleId === row.id ? 'true' : 'false',
-                            disabled: busy === `artist:${row.id}`,
-                            onClick: () => {
-                              onPickArtist(row.id)
-                              setStylePickerOpen(false)
-                            }
-                          },
-                          h(
-                            'span',
-                            { className: 'nai-s-stylecard-art' },
-                            row.hasThumb || row.hasImage || row.hasCover ? h('img', { src: artistThumb(row.id, row.coverVersion), alt: '', loading: 'lazy' }) : swatch(row.name, row.group)
-                          ),
-                          h('span', { className: 'nai-s-stylecard-scrim' }),
-                          h(
-                            'span',
-                            { className: 'nai-s-stylecard-text' },
-                            h('span', { className: 'nai-s-stylecard-name' }, row.name),
-                            h('span', { className: 'nai-s-stylecard-meta' }, row.user ? t('sideArtMine') : row.edited ? t('sideArtEdited') : row.group || `#${row.id}`)
-                          )
-                        ),
-                        row.hasThumb || row.hasImage || row.hasCover
-                          ? h(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'nai-s-stylecard-eye',
-                                'aria-label': t('sideStylePreview'),
-                                title: t('sideStylePreview'),
-                                onClick: (event) => {
-                                  event.stopPropagation()
-                                  openArtistPreview(row.id)
-                                }
-                              },
-                              '⤢'
-                            )
-                          : null
-                      )
-                    )
-                  ),
-              artistTotal > 0 && artists.length === 0 ? h('div', { className: 'nai-s-empty' }, t('sideStyleEmpty')) : null,
+              h(ArtistGallery, {
+                artists,
+                activeId: activeStyleId,
+                totalCount: artistTotal,
+                favoriteCount: artistFavCount,
+                styleTags: artistStyleTags,
+                activeStyleTag: artistStyleTag,
+                favoriteOnly: artistFavOnly,
+                groups: artistGroupsList.length > 0 ? artistGroupsList : groups,
+                activeGroup: artistGroup,
+                folders: artistFolders,
+                busy,
+                compact: true,
+                includeNoneCard: true,
+                artistThumb,
+                onPick: (id) => {
+                  onPickArtist(id)
+                  if (id >= 0) setStylePickerOpen(false)
+                },
+                onPreview: openArtistPreview,
+                onToggleFavorite: onToggleArtistFavorite,
+                onFilterChange: onArtistFilterChange,
+                onGenerateCover: onGenerateArtistSampleCover,
+                t
+              }),
               h(
                 'div',
                 { className: 'nai-s-row' },
@@ -3495,6 +3559,17 @@ function NaiPanel(props) {
     // its index card moves to 设置 with a note on how to fill it.
     const hasBooks = (libInfo?.indexed ?? status?.libraries ?? []).some((row) => Number(row?.entries) > 0)
     const elapsed = busySince > 0 ? Math.max(0, Math.round((Date.now() - busySince) / 1000)) : 0
+    const renderStageText = String(busy).startsWith('artcover:')
+      ? t('artistGenCoverRunning')
+      : renderProgress && renderProgress.received > 0
+        ? t('renderStageStream')
+        : elapsed < 2
+          ? t('renderStagePrep')
+          : elapsed < 10
+            ? t('renderStageSample')
+            : elapsed < 25
+              ? t('renderStageDetail')
+              : t('renderStageQueue')
     const net = status?.network ?? null
     const modelOptions = (Array.isArray(status?.models) && status.models.length > 0 ? status.models : MODEL_FALLBACK).filter(
       (model) => model && model.id && !model.inpaint && !/-inpainting$/.test(model.id)
@@ -4242,14 +4317,147 @@ function NaiPanel(props) {
         )
       ),
 
-      // 出图
+      // --------------------------------- 视觉参考区（独立卡片，避免与下方出图按钮粘连） --
+      isV5Model
+        ? h(
+            'div',
+            { className: 'nai-s-ref-card' },
+            h(
+              'div',
+              { className: 'nai-s-vibe-head' },
+              h('span', { className: 'nai-s-vibe-title' }, t('preciseRefTitle')),
+              h('span', { className: 'nai-s-sp' }),
+              h('span', { className: 'nai-s-hint nai-s-mono' }, preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'))
+            ),
+            h(PreciseRefCard, {
+              model: activeModel,
+              refs: preciseRefs,
+              onChange: setPreciseRefs,
+              characters: charList,
+              shots,
+              savedPresets: preciseRefPresets,
+              onSavePreset: onSavePreciseRefPreset,
+              onDeletePreset: onDeletePreciseRefPreset,
+              compact: true,
+              t
+            }),
+            h('span', { className: 'nai-s-hint' }, t('vibeV5Note'))
+          )
+        : h(
+            'div',
+            {
+              className: 'nai-s-vibe',
+              style: { margin: 0 },
+              'data-on': vibes.length > 0 ? '1' : '0',
+              'data-drop': vibeDrop ? '1' : undefined,
+              onDragOver: (event) => {
+                if ([...(event.dataTransfer?.items ?? [])].some((item) => item.kind === 'file')) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setVibeDrop(true)
+                }
+              },
+              onDragLeave: (event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setVibeDrop(false)
+              },
+              onDrop: (event) => {
+                setVibeDrop(false)
+                const file = [...(event.dataTransfer?.files ?? [])].find((f) => /^image\//.test(f.type) || /\.naiv4vibe$/i.test(f.name)) ?? null
+                if (file) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  takeVibe(file)
+                }
+              },
+              onPaste: (event) => {
+                const file = imageFromTransfer(event.clipboardData)
+                if (file) {
+                  event.preventDefault()
+                  takeVibe(file)
+                }
+              }
+            },
+            h(
+              'div',
+              { className: 'nai-s-vibe-head' },
+              h('span', { className: 'nai-s-vibe-title' }, t('vibeTitle')),
+              h('span', { className: 'nai-s-sp' }),
+              vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, `${vibes.length}/3`) : null,
+              btn(t('vibeAdd'), () => vibeFileInput.current?.click(), {
+                kind: 'ghost',
+                size: 's',
+                title: `${t('vibeHint')} · ${t('vibeImportFile')}`,
+                disabled: vibes.length >= 3
+              })
+            ),
+            vibes.length === 0
+              ? h('span', { className: 'nai-s-hint' }, t('vibeEmpty'))
+              : h(
+                  'div',
+                  { className: 'nai-s-vibe-list' },
+                  vibes.map((row) =>
+                    h(
+                      'span',
+                      { key: row.key, className: 'nai-s-tok', title: row.encodedBase64 ? `${row.name} (.naiv4vibe)` : row.name },
+                      row.dataUrl ? h('img', { src: row.dataUrl, alt: '' }) : h('span', { className: 'nai-s-mono', style: { padding: '0 4px', fontSize: 10 } }, 'VIBE'),
+                      h('button', { type: 'button', 'aria-label': t('sideRemove'), onClick: () => dropVibe(row.key) }, '×')
+                    )
+                  )
+                ),
+            vibes.length > 0
+              ? h(
+                  'div',
+                  { className: 'nai-s-vibe-knobs' },
+                  h(
+                    'label',
+                    { className: 'nai-s-vibe-knob', title: t('vibeStrengthHint') },
+                    h('span', null, `${t('vibeStrength')} ${vibeStrength.toFixed(2)}`),
+                    h('input', {
+                      type: 'range',
+                      min: 0,
+                      max: 1,
+                      step: 0.05,
+                      value: vibeStrength,
+                      onChange: (event) => setVibeStrength(Number(event.target.value))
+                    })
+                  ),
+                  h(
+                    'label',
+                    { className: 'nai-s-vibe-knob', title: t('vibeInfoHint') },
+                    h('span', null, `${t('vibeInfo')} ${vibeInfo.toFixed(2)}`),
+                    h('input', {
+                      type: 'range',
+                      min: 0,
+                      max: 1,
+                      step: 0.05,
+                      value: vibeInfo,
+                      onChange: (event) => setVibeInfo(Number(event.target.value))
+                    })
+                  )
+                )
+              : null,
+            vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, t('vibeNote')) : null,
+            h('input', {
+              ref: vibeFileInput,
+              type: 'file',
+              accept: 'image/png,image/jpeg,image/webp,.naiv4vibe,application/json',
+              style: { display: 'none' },
+              onChange: (event) => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                if (file) takeVibe(file)
+              }
+            })
+          ),
+
+      // 出图动作栏（独立卡片）
       h(
         'div',
         { className: 'nai-s-composer' },
         pngMeta !== null
           ? h(
               'div',
-              { className: 'nai-s-composer-bar', style: { borderTop: 0, flexWrap: 'wrap', gap: 6 } },
+              { className: 'nai-s-composer-bar nai-s-composer-bar-meta', style: { borderTop: 0, flexWrap: 'wrap', gap: 6 } },
               h(
                 'span',
                 { className: 'nai-s-receipt nai-s-mono', title: pngMeta.source ?? '', style: { flexBasis: '100%' } },
@@ -4281,140 +4489,6 @@ function NaiPanel(props) {
               })
             )
           : null,
-        // --------------------------------- 视觉参考区（按模型自适应） --
-        // V5: promotes Precise Reference (V5's native Character/Style/Outfit ref)
-        // directly above the Render bar since Vibe Transfer is V4/V4.5-only.
-        // V4.5: shows Vibe Transfer (.naiv4vibe reuse supported) + Precise Reference.
-        isV5Model
-          ? h(
-              'div',
-              { className: 'nai-s-pref-box' },
-              h(
-                'div',
-                { className: 'nai-s-vibe-head' },
-                h('span', { className: 'nai-s-vibe-title' }, t('preciseRefTitle')),
-                h('span', { className: 'nai-s-sp' }),
-                h('span', { className: 'nai-s-hint nai-s-mono' }, preciseRefs.length > 0 ? `×${preciseRefs.length} · +${preciseRefs.length * 5} Anlas` : t('preciseRefEmpty'))
-              ),
-              h(PreciseRefCard, {
-                model: activeModel,
-                refs: preciseRefs,
-                onChange: setPreciseRefs,
-                characters: charList,
-                shots,
-                savedPresets: preciseRefPresets,
-                onSavePreset: onSavePreciseRefPreset,
-                onDeletePreset: onDeletePreciseRefPreset,
-                compact: true,
-                t
-              }),
-              h('span', { className: 'nai-s-hint' }, t('vibeV5Note'))
-            )
-          : h(
-              'div',
-              {
-                className: 'nai-s-vibe',
-                'data-on': vibes.length > 0 ? '1' : '0',
-                'data-drop': vibeDrop ? '1' : undefined,
-                onDragOver: (event) => {
-                  if ([...(event.dataTransfer?.items ?? [])].some((item) => item.kind === 'file')) {
-                    event.preventDefault()
-                    event.stopPropagation()
-                    setVibeDrop(true)
-                  }
-                },
-                onDragLeave: (event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget)) setVibeDrop(false)
-                },
-                onDrop: (event) => {
-                  setVibeDrop(false)
-                  const file = [...(event.dataTransfer?.files ?? [])].find((f) => /^image\//.test(f.type) || /\.naiv4vibe$/i.test(f.name)) ?? null
-                  if (file) {
-                    event.preventDefault()
-                    event.stopPropagation()
-                    takeVibe(file)
-                  }
-                },
-                onPaste: (event) => {
-                  const file = imageFromTransfer(event.clipboardData)
-                  if (file) {
-                    event.preventDefault()
-                    takeVibe(file)
-                  }
-                }
-              },
-              h(
-                'div',
-                { className: 'nai-s-vibe-head' },
-                h('span', { className: 'nai-s-vibe-title' }, t('vibeTitle')),
-                h('span', { className: 'nai-s-sp' }),
-                vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, `${vibes.length}/3`) : null,
-                btn(t('vibeAdd'), () => vibeFileInput.current?.click(), {
-                  kind: 'ghost',
-                  size: 's',
-                  title: `${t('vibeHint')} · ${t('vibeImportFile')}`,
-                  disabled: vibes.length >= 3
-                })
-              ),
-              vibes.length === 0
-                ? h('span', { className: 'nai-s-hint' }, t('vibeEmpty'))
-                : h(
-                    'div',
-                    { className: 'nai-s-vibe-list' },
-                    vibes.map((row) =>
-                      h(
-                        'span',
-                        { key: row.key, className: 'nai-s-tok', title: row.encodedBase64 ? `${row.name} (.naiv4vibe)` : row.name },
-                        row.dataUrl ? h('img', { src: row.dataUrl, alt: '' }) : h('span', { className: 'nai-s-mono', style: { padding: '0 4px', fontSize: 10 } }, 'VIBE'),
-                        h('button', { type: 'button', 'aria-label': t('sideRemove'), onClick: () => dropVibe(row.key) }, '×')
-                      )
-                    )
-                  ),
-              vibes.length > 0
-                ? h(
-                    'div',
-                    { className: 'nai-s-vibe-knobs' },
-                    h(
-                      'label',
-                      { className: 'nai-s-vibe-knob', title: t('vibeStrengthHint') },
-                      h('span', null, `${t('vibeStrength')} ${vibeStrength.toFixed(2)}`),
-                      h('input', {
-                        type: 'range',
-                        min: 0,
-                        max: 1,
-                        step: 0.05,
-                        value: vibeStrength,
-                        onChange: (event) => setVibeStrength(Number(event.target.value))
-                      })
-                    ),
-                    h(
-                      'label',
-                      { className: 'nai-s-vibe-knob', title: t('vibeInfoHint') },
-                      h('span', null, `${t('vibeInfo')} ${vibeInfo.toFixed(2)}`),
-                      h('input', {
-                        type: 'range',
-                        min: 0,
-                        max: 1,
-                        step: 0.05,
-                        value: vibeInfo,
-                        onChange: (event) => setVibeInfo(Number(event.target.value))
-                      })
-                    )
-                  )
-                : null,
-              vibes.length > 0 ? h('span', { className: 'nai-s-hint' }, t('vibeNote')) : null,
-              h('input', {
-                ref: vibeFileInput,
-                type: 'file',
-                accept: 'image/png,image/jpeg,image/webp,.naiv4vibe,application/json',
-                style: { display: 'none' },
-                onChange: (event) => {
-                  const file = event.target.files?.[0]
-                  event.target.value = ''
-                  if (file) takeVibe(file)
-                }
-              })
-            ),
         h(
           'div',
           { className: 'nai-s-composer-bar', style: { borderTop: 0, flexWrap: 'wrap' } },
@@ -4682,7 +4756,37 @@ function NaiPanel(props) {
           'div',
           { className: 'nai-s-split-right' },
           h('div', { className: 'nai-s-sect', style: { marginTop: 0, paddingTop: 0, borderTop: 0 } }, h('span', { className: 'nai-s-sp' }, t('sideLatest')), btn(t('refresh'), refresh, { kind: 'ghost', size: 's' })),
-          shots.length === 0 ? h('div', { className: 'nai-s-empty' }, t('sideGalleryEmpty')) : shot(shots[0], true),
+          rendering && (busy === 'render' || String(busy).startsWith('artcover:'))
+            ? h(
+                'div',
+                {
+                  className: 'nai-s-render-canvas',
+                  style: { aspectRatio: `${Number(renderSize.width) || 832} / ${Number(renderSize.height) || 1216}` }
+                },
+                h('div', { className: 'nai-s-render-stage' }, renderStageText),
+                h(
+                  'div',
+                  { className: 'nai-s-render-meta nai-s-mono' },
+                  h('span', null, `${elapsed}s`),
+                  h('span', null, `${renderSize.width ?? 832}×${renderSize.height ?? 1216}`),
+                  styleOn && styleName ? h('span', null, `· ${styleName}`) : null
+                ),
+                renderProgress && renderProgress.received > 0
+                  ? h(
+                      'div',
+                      { className: 'nai-s-render-bar' },
+                      h('span', {
+                        style: {
+                          width: renderProgress.total > 0 ? `${Math.min(100, Math.round((renderProgress.received / renderProgress.total) * 100))}%` : '65%'
+                        }
+                      })
+                    )
+                  : null,
+                btn(t('sideCancel'), onCancelRender, { kind: 'ghost', size: 's' })
+              )
+            : shots.length === 0
+              ? h('div', { className: 'nai-s-empty' }, t('sideGalleryEmpty'))
+              : shot(shots[0], true),
           shots.length > 1 ? h('div', { className: 'nai-s-shots' }, shots.slice(1, 13).map((file) => shot(file, false))) : null,
           h(SessionTimeline, {
             items: timeline,
@@ -5337,55 +5441,31 @@ function NaiPanel(props) {
           busy: busy === 'artist-folder',
           t
         }),
-        groupChips(),
         h('div', { className: 'nai-s-hint' }, `${t('artistCount')} ${artistTotal} · ${t('artistCurrent')}：${styleOn ? styleName : t('artistNone')}`),
-        artistTotal === 0
-          ? h(
-              'div',
-              { className: 'nai-s-stack' },
-              h('p', { className: 'nai-s-hint' }, t('sideArtistEmpty')),
-              h('code', { className: 'nai-s-cmd' }, 'node import-artists.mjs <画师串.json> [更多.json …]')
-            )
-          : h(
-              'div',
-              { className: 'nai-s-artists' },
-              artists.map((row) =>
-                h(
-                  'div',
-                  { key: row.id, className: 'nai-s-artist-wrap' },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'nai-s-artist',
-                      title: row.name,
-                      'aria-pressed': activeStyleId === row.id ? 'true' : 'false',
-                      ref: activeStyleId === row.id ? selectedArtistRow : undefined,
-                      disabled: busy === `artist:${row.id}`,
-                      onClick: () => onPickArtist(row.id)
-                    },
-                    row.hasThumb || row.hasImage || row.hasCover
-                      ? h('img', { src: `${API}/artist-image?id=${row.id}&thumb=1${row.coverVersion ? `&v=${encodeURIComponent(row.coverVersion)}` : ''}`, alt: '', loading: 'lazy' })
-                      : swatch(row.name, row.group),
-                    h('span', { className: 'nai-s-artist-name' }, row.name, h('span', { className: 'nai-s-mono', style: { display: 'block', color: 'var(--ink4)' } }, `#${row.id}`))
-                  ),
-                  artistFolders.length > 0
-                    ? h(
-                        'select',
-                        {
-                          className: 'nai-s-in nai-s-artist-folder-sel',
-                          'aria-label': t('folderAssignLabel'),
-                          title: t('folderAssignLabel'),
-                          value: row.folderId ?? '',
-                          onChange: (event) => onAssignArtistFolder([row.id], event.target.value)
-                        },
-                        h('option', { value: '' }, '—'),
-                        artistFolders.map((f) => h('option', { key: f.id, value: f.id }, f.name))
-                      )
-                    : null
-                )
-              )
-            ),
+        h(ArtistGallery, {
+          artists,
+          activeId: activeStyleId,
+          totalCount: artistTotal,
+          favoriteCount: artistFavCount,
+          styleTags: artistStyleTags,
+          activeStyleTag: artistStyleTag,
+          favoriteOnly: artistFavOnly,
+          groups: artistGroupsList.length > 0 ? artistGroupsList : groups,
+          activeGroup: artistGroup,
+          folders: artistFolders,
+          busy,
+          compact: false,
+          includeNoneCard: false,
+          artistThumb,
+          onPick: onPickArtist,
+          onPreview: openArtistPreview,
+          onToggleFavorite: onToggleArtistFavorite,
+          onFilterChange: onArtistFilterChange,
+          onGenerateCover: onGenerateArtistSampleCover,
+          onAssignFolder: onAssignArtistFolder,
+          onDedupe: onDedupeArtists,
+          t
+        }),
       ),
       // character DNA
       h(
@@ -5874,23 +5954,7 @@ function NaiPanel(props) {
             ? h('p', { className: 'nai-s-hint' }, t('sideBalanceHint'))
             : balance.error
               ? h('p', { className: 'nai-s-hint', style: { color: 'var(--bad)' } }, balance.error)
-              : balanceRows.map((row) =>
-                  h(
-                    'div',
-                    { key: row.id ?? row.fingerprint, className: 'nai-s-balance-row' },
-                    h('span', { className: 'nai-s-dot', 'data-ok': row.ok ? '1' : '0' }),
-                    h('span', { className: 'nai-s-balance-key' }, row.label || row.fingerprint || t('sideUnnamedKey')),
-                    row.ok
-                      ? h(
-                          'span',
-                          { className: 'nai-s-mono' },
-                          [energyText(row.energy), `${t('sideAnlas')} ${fmtCount(row.anlas?.total)}`, row.anlas ? `(${fmtCount(row.anlas.fixed)} + ${fmtCount(row.anlas.purchased)})` : null, row.tier !== null && row.tier !== undefined ? `tier ${row.tier}` : null]
-                            .filter(Boolean)
-                            .join(' · ')
-                        )
-                      : h('span', { className: 'nai-s-hint', style: { color: 'var(--bad)' } }, row.error ?? t('failed'))
-                  )
-                )
+              : h(QuotaList, { rows: balanceRows, checkedAt: balance?.checkedAt, t })
         ),
         probed === null
           ? null
@@ -6499,12 +6563,18 @@ function NaiPanel(props) {
                   h(
                     'span',
                     { className: 'nai-s-mono' },
-                    `${status?.model ?? ''}${keySum && keySum.keyCount > 1 ? ` · ${keySum.usableKeyCount} keys` : ''}${
-                      balanceFirst ? `${balanceFirst.energy && !balanceFirst.energy.unavailable ? ` · ⚡${balanceFirst.energy.percent}%` : ''} · ${fmtCount(balanceFirst.anlas?.total)} Anlas` : ''
-                    }`
+                    `${status?.model ?? ''}${keySum && keySum.keyCount > 1 ? ` · ${keySum.usableKeyCount} keys` : ''}`
                   )
                 )
               ),
+              h(QuotaGauge, {
+                balance,
+                busy: balanceBusy,
+                credentialOk,
+                onRefresh: loadBalance,
+                onOpenSettings: () => setSideNav('settings'),
+                t
+              }),
               hasUpdateBadge
                 ? h(
                     'button',
@@ -6567,11 +6637,10 @@ function NaiPanel(props) {
                   'span',
                   null,
                   [
-                    `${t('sideRenderWaiting')} ${elapsed}s`,
+                    `${renderStageText} (${elapsed}s)`,
                     renderProgress && renderProgress.received > 0
                       ? ` · ${t('sideRenderReceived')} ${formatBytes(renderProgress.received)}${renderProgress.total ? ` / ${formatBytes(renderProgress.total)}` : ''}`
-                      : '',
-                    elapsed >= 25 ? ` · ${t('sideRenderSlow')}` : ''
+                      : ''
                   ].join('')
                 ),
                 h('button', { type: 'button', onClick: onCancelRender }, t('sideCancel'))

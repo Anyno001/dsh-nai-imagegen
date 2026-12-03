@@ -44,7 +44,9 @@ import {
   savePreset as savePresetDoc,
   selectPreset as selectPresetDoc
 } from '../lib/presets.js'
+import vm from 'node:vm'
 import { isWithin, resolveWithin } from '../lib/util.js'
+import { buildIndex as buildArtistIndex, extractStyleTags, extractTopArtists, normalizeNameKey, normalizePromptKey } from '../lib/artists.js'
 
 let passed = 0
 const failures = []
@@ -2630,6 +2632,140 @@ await check('precise reference presets save, list, serve image, and delete clean
   })
   assert.equal(deleted.status, 200)
   assert.equal(JSON.parse(deleted.body).items.some((r) => r.id === item.id), false)
+})
+
+await check('i18n dictionaries zh.js and en.js maintain 100% key parity', async () => {
+  const loadCjsDict = async (relPath) => {
+    const mod = { exports: {} }
+    const src = await readFile(new URL(relPath, import.meta.url), 'utf8')
+    vm.runInNewContext(src, { module: mod, exports: mod.exports })
+    return mod.exports
+  }
+  const zh = await loadCjsDict('../src/client/i18n/zh.js')
+  const en = await loadCjsDict('../src/client/i18n/en.js')
+  const zhKeys = Object.keys(zh)
+  const enKeys = Object.keys(en)
+  const missingInEn = zhKeys.filter((k) => !(k in en))
+  const missingInZh = enKeys.filter((k) => !(k in zh))
+  assert.deepEqual(missingInEn, [], `Keys missing in en.js: ${missingInEn.join(', ')}`)
+  assert.deepEqual(missingInZh, [], `Keys missing in zh.js: ${missingInZh.join(', ')}`)
+  assert.ok(zhKeys.length >= 650)
+})
+
+await check('artists smart style tags, top artist extraction, and overwriteDuplicates index building', async () => {
+  assert.equal(normalizeNameKey('  【厚涂】Mika（V2）  '), normalizeNameKey('[厚涂]mika(v2)'))
+  assert.equal(normalizePromptKey('artist:ask ,  1girl,  impasto '), normalizePromptKey('artist:ask, 1girl, impasto'))
+
+  const tags = extractStyleTags('赛璐璐清新感', 'artist:mika_pikazo, flat color, watercolor, cinematic lighting')
+  assert.ok(tags.includes('平涂/赛璐璐'))
+  assert.ok(tags.includes('水彩/淡彩'))
+  assert.ok(tags.includes('电影光影'))
+
+  const top = extractTopArtists('{artist:ask}, 1.2::artist:mika_pikazo::, [artist:ciloranko], masterpiece')
+  assert.deepEqual(top, ['ask', 'mika pikazo', 'ciloranko'])
+
+  const dir = await mkdtemp(join(tmpdir(), 'nai-art-ow-'))
+  try {
+    const png1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const arch1 = join(dir, 'pack1.json')
+    const arch2 = join(dir, 'pack2.json')
+    const idxPath = join(dir, 'index.json')
+    await writeFile(
+      arch1,
+      JSON.stringify([
+        { name: '光影厚涂A', sequence: 1, positivePrompt: 'artist:ask, impasto', negativePrompt: 'lowres', referenceImage: png1x1 },
+        { name: '淡彩水彩B', sequence: 2, positivePrompt: 'artist:rella, watercolor', negativePrompt: 'bad' }
+      ])
+    )
+    await writeFile(
+      arch2,
+      JSON.stringify([
+        // Same normalized name, updated prompt, no referenceImage -> should overwrite prompt while keeping arch1's image!
+        { name: '  光影厚涂a ', sequence: 1, positivePrompt: 'artist:ask, impasto, cinematic lighting', negativePrompt: 'lowres' },
+        // Different name, identical normalized prompt to B -> should overwrite in place!
+        { name: '淡彩水彩B-重命名版', sequence: 2, positivePrompt: 'artist:rella ,  watercolor ', negativePrompt: 'bad' }
+      ])
+    )
+    const built = await buildArtistIndex({ sourceFiles: [arch1, arch2], indexPath: idxPath, overwriteDuplicates: true })
+    assert.equal(built.count, 2)
+    assert.ok(built.overwritten >= 2)
+    const idxDoc = JSON.parse(await readFile(idxPath, 'utf8'))
+    assert.equal(idxDoc.entries.length, 2)
+    assert.match(idxDoc.entries[0].positivePrompt, /cinematic lighting/)
+    assert.ok(idxDoc.entries[0].image !== null, 'existing referenceImage must survive overwrite when newer record lacks one')
+    assert.equal(idxDoc.entries[1].name, '淡彩水彩B-重命名版')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('artists HTTP routes support favorites, styleTag filter, overwrite-on-import, and dedupe preserving user metadata', async () => {
+  // Import an artist archive via /artists/import
+  const imp1 = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/import',
+    body: JSON.stringify({
+      filename: '乱糟糟导入文件名_v1.json',
+      payload: [
+        { name: '厚涂光影串', positivePrompt: 'artist:ask, impasto, cinematic lighting', negativePrompt: 'lowres' },
+        { name: '水彩清透串', positivePrompt: 'artist:rella, watercolor, pastel', negativePrompt: 'lowres' }
+      ]
+    })
+  })
+  assert.equal(imp1.status, 200, imp1.body)
+
+  const listAll = JSON.parse((await call(handler, { url: '/nai-imagegen/api/artists?limit=100' })).body)
+  const target = listAll.artists.find((a) => a.name === '厚涂光影串')
+  assert.ok(target, 'imported artist should be listed')
+  assert.ok(Array.isArray(listAll.styleTags) && listAll.styleTags.some((s) => s.tag === '厚涂'))
+
+  // Favorite toggle & filter
+  const favRes = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/favorite',
+    body: JSON.stringify({ id: target.id, favorite: true })
+  })
+  assert.equal(favRes.status, 200)
+  const favList = JSON.parse((await call(handler, { url: '/nai-imagegen/api/artists?favorite=1' })).body)
+  assert.equal(favList.favoriteCount >= 1, true)
+  assert.ok(favList.artists.some((a) => a.id === target.id && a.favorite === true))
+
+  // StyleTag filter
+  const wcList = JSON.parse((await call(handler, { url: `/nai-imagegen/api/artists?styleTag=${encodeURIComponent('水彩/淡彩')}` })).body)
+  assert.ok(wcList.artists.some((a) => a.name === '水彩清透串'))
+  assert.equal(wcList.artists.some((a) => a.name === '厚涂光影串'), false)
+
+  // Save a duplicate custom user entry with same name, then run /artists/dedupe
+  const userSave = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/user/save',
+    body: JSON.stringify({
+      name: '厚涂光影串',
+      positivePrompt: 'artist:ask, impasto, cinematic lighting, masterpiece',
+      negativePrompt: 'lowres'
+    })
+  })
+  assert.equal(userSave.status, 200)
+  const deduped = JSON.parse((await call(handler, { method: 'POST', url: '/nai-imagegen/api/artists/dedupe', body: '{}' })).body)
+  assert.equal(deduped.ok, true)
+  assert.ok(deduped.mergedUser >= 1, 'duplicate user entry matching archive name should merge cleanly')
+
+  const afterDedupe = JSON.parse((await call(handler, { url: '/nai-imagegen/api/artists?limit=100' })).body)
+  const matches = afterDedupe.artists.filter((a) => a.name === '厚涂光影串')
+  assert.equal(matches.length, 1, 'only one merged entry should remain for 厚涂光影串')
+  assert.equal(matches[0].favorite, true, 'favorite flag must survive deduplication')
+})
+
+await check('client bundle includes v1.0.4 pointer-captured viewer zoom/drag, QuotaGauge, 3-view ArtistGallery, and separated ref card', async () => {
+  const built = await buildClientSource()
+  assert.match(built, /function QuotaGauge\(/)
+  assert.match(built, /function ArtistGallery\(/)
+  assert.match(built, /nai-s-ref-card/)
+  assert.match(built, /nai-s-render-canvas/)
+  assert.match(built, /clampPan\(/)
+  assert.match(built, /setPointerCapture/)
+  assert.doesNotMatch(built, /replay\(frame,/)
+  assert.doesNotMatch(built, /addEventListener\('pointerleave',\s*\(\)\s*=>\s*\{\s*if\s*\(zoom\s*>\s*1\)\s*\{\s*pan\s*=\s*\{\s*x:\s*0/)
 })
 
 // --------------------------------------------------------------------- report --

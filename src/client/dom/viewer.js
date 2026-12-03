@@ -1,5 +1,6 @@
 /**
- * Floating modal image viewer with keyboard navigation, zoom & pan,
+ * Floating modal image viewer with keyboard navigation, cursor-centered wheel
+ * zoom, drag-to-pan (with pointer capture and accurate bounds clamping),
  * filmstrip, metadata inspection, download, load-back, and two-click delete.
  */
 const { api } = require('../api.js')
@@ -21,6 +22,7 @@ function openWbViewer(options) {
   let zoom = 1
   const pan = { x: 0, y: 0 }
   let meta = null
+  let dragState = null // { pointerId, startX, startY, originX, originY, moved }
 
   const root = document.createElement('div')
   root.className = 'nai-s nai-s-viewer'
@@ -216,27 +218,64 @@ function openWbViewer(options) {
         }, 'danger')
       : null
 
+  const zoomOutBtn = button('−', () => setZoom(zoom <= 1.25 ? 1 : Number((zoom / 1.35).toFixed(2))))
   const zoomButton = button('1×', () => setZoom(zoom > 1 ? 1 : 2))
+  const zoomInBtn = button('＋', () => setZoom(Math.min(5, Number((zoom * 1.35).toFixed(2)))))
   zoomButton.setAttribute('aria-label', t('sideViewerZoom'))
-  acts.append(...[download, copy, load, edit, cover, remove, zoomButton].filter(Boolean))
+  acts.append(...[download, copy, load, edit, cover, remove, zoomOutBtn, zoomButton, zoomInBtn].filter(Boolean))
 
   panel.append(head, stage, strip, bar)
   root.append(panel)
 
+  const clampPan = () => {
+    if (zoom <= 1) {
+      pan.x = 0
+      pan.y = 0
+      return
+    }
+    const stageW = stage.clientWidth || 640
+    const stageH = stage.clientHeight || 480
+    const imgW = img.offsetWidth || stageW * 0.75
+    const imgH = img.offsetHeight || stageH * 0.85
+    const maxX = Math.max(0, (imgW * zoom - stageW + 64) / 2)
+    const maxY = Math.max(0, (imgH * zoom - stageH + 64) / 2)
+    pan.x = Math.min(maxX, Math.max(-maxX, pan.x))
+    pan.y = Math.min(maxY, Math.max(-maxY, pan.y))
+  }
+
   const applyZoom = () => {
+    clampPan()
     frame.style.transform = `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`
     if (zoom > 1) stage.dataset.zoomed = '1'
     else delete stage.dataset.zoomed
-    zoomButton.textContent = zoom > 1 ? `${zoom}×` : '1×'
+    zoomButton.textContent = zoom > 1 ? `${Number(zoom.toFixed(1))}×` : '1×'
   }
-  const setZoom = (value) => {
-    zoom = Math.min(4, Math.max(1, Number(value) || 1))
-    if (zoom === 1) {
+
+  const setZoom = (value, clientX, clientY) => {
+    const prevZoom = zoom
+    const nextZoom = Math.min(5, Math.max(1, Number(value) || 1))
+    if (nextZoom === 1) {
+      zoom = 1
       pan.x = 0
       pan.y = 0
+    } else if (clientX !== undefined && clientY !== undefined && prevZoom !== nextZoom) {
+      const rect = stage.getBoundingClientRect()
+      const cx = clientX - (rect.left + rect.width / 2)
+      const cy = clientY - (rect.top + rect.height / 2)
+      const ratio = nextZoom / prevZoom
+      pan.x = cx - (cx - pan.x) * ratio
+      pan.y = cy - (cy - pan.y) * ratio
+      zoom = nextZoom
+    } else {
+      zoom = nextZoom
     }
     applyZoom()
   }
+
+  img.addEventListener('load', () => {
+    if (zoom > 1) applyZoom()
+  })
+
   const replay = (node, frames) => {
     node.style.animation = 'none'
     void node.offsetWidth
@@ -294,7 +333,9 @@ function openWbViewer(options) {
     if (cover) cover.hidden = !gallery
     if (remove) remove.hidden = !gallery
     setZoom(1)
-    if (dir !== undefined) replay(frame, dir === 'next' ? 'nai-step-next .26s cubic-bezier(.16,1,.3,1) both' : 'nai-step-prev .26s cubic-bezier(.16,1,.3,1) both')
+    if (dir !== undefined) {
+      replay(img, dir === 'next' ? 'nai-step-next .24s cubic-bezier(.16,1,.3,1)' : 'nai-step-prev .24s cubic-bezier(.16,1,.3,1)')
+    }
     paintStrip()
     if (!gallery) return
     const wanted = entry.name
@@ -341,10 +382,10 @@ function openWbViewer(options) {
       step(1, entries.length - 1)
     } else if (key === '+' || key === '=') {
       event.preventDefault()
-      setZoom(zoom + 1)
+      setZoom(zoom * 1.25)
     } else if (key === '-' || key === '_') {
       event.preventDefault()
-      setZoom(zoom - 1)
+      setZoom(zoom / 1.25 <= 1.05 ? 1 : zoom / 1.25)
     } else if (key === '0') {
       event.preventDefault()
       setZoom(1)
@@ -371,27 +412,81 @@ function openWbViewer(options) {
   activeViewerClose = close
   prev.addEventListener('click', () => step(-1))
   next.addEventListener('click', () => step(1))
-  stage.addEventListener('click', (event) => {
+
+  // Smooth wheel zoom centered at cursor position.
+  stage.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault()
+      const factor = event.deltaY < 0 ? 1.2 : 1 / 1.2
+      const target = zoom * factor
+      setZoom(target < 1.06 ? 1 : target, event.clientX, event.clientY)
+    },
+    { passive: false }
+  )
+
+  // Drag-to-pan when zoomed; stationary click toggles 1× <-> 2× centered on click.
+  stage.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return
     if (event.target !== stage && event.target !== frame && event.target !== img) return
-    setZoom(zoom > 1 ? 1 : 2)
+    event.preventDefault()
+    dragState = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: pan.x,
+      originY: pan.y,
+      moved: false
+    }
+    if (zoom > 1) {
+      frame.dataset.dragging = '1'
+      stage.dataset.dragging = '1'
+    }
+    try {
+      stage.setPointerCapture(event.pointerId)
+    } catch {
+      // ignore synthetic events
+    }
   })
+
+  stage.addEventListener('pointermove', (event) => {
+    if (!dragState || event.pointerId !== dragState.pointerId) return
+    const dx = event.clientX - dragState.startX
+    const dy = event.clientY - dragState.startY
+    if (!dragState.moved && Math.hypot(dx, dy) >= 5) {
+      dragState.moved = true
+    }
+    if (zoom > 1 && dragState.moved) {
+      pan.x = dragState.originX + dx
+      pan.y = dragState.originY + dy
+      applyZoom()
+    }
+  })
+
+  const finishDrag = (event) => {
+    if (!dragState || (event && event.pointerId !== undefined && event.pointerId !== dragState.pointerId)) return
+    const wasMoved = dragState.moved
+    const clickX = event?.clientX
+    const clickY = event?.clientY
+    try {
+      stage.releasePointerCapture(dragState.pointerId)
+    } catch {
+      // ignore
+    }
+    dragState = null
+    delete frame.dataset.dragging
+    delete stage.dataset.dragging
+    if (!wasMoved && event?.type === 'pointerup') {
+      setZoom(zoom > 1 ? 1 : 2, clickX, clickY)
+    }
+  }
+  stage.addEventListener('pointerup', finishDrag)
+  stage.addEventListener('pointercancel', finishDrag)
+
   root.addEventListener('pointerdown', (event) => {
     if (event.target === root) close()
   })
-  stage.addEventListener('pointermove', (event) => {
-    if (zoom <= 1) return
-    const rect = stage.getBoundingClientRect()
-    const half = (zoom - 1) / 2
-    pan.x = (0.5 - (event.clientX - rect.left) / rect.width) * rect.width * half * 2
-    pan.y = (0.5 - (event.clientY - rect.top) / rect.height) * rect.height * half * 2
-    applyZoom()
-  })
-  stage.addEventListener('pointerleave', () => {
-    if (zoom <= 1) return
-    pan.x = 0
-    pan.y = 0
-    applyZoom()
-  })
+
   document.addEventListener('keydown', onKey, true)
   document.body.append(root)
   paint()
