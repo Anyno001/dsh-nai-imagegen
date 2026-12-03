@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04 · 1.0.6
+
+### Fixed
+
+- **Git 自更新兼容远端重打标签（`would clobber existing tag`）**：`lib/updater.js` 执行 Git 拉取时改为 `git fetch --tags --force origin`，避免远端历史标签移动时 Git 2.20+ 因标签覆盖保护退出码为 `1` 导致一键更新中断；同时已将远端 `v1.0.4` 标签恢复对齐至原始提交 `ad3538d`，旧客户端无需敲命令直接点「检查更新 → 立即更新」即可顺畅升级。
+
 ## 2026-12-04 · 1.0.5
 
 ### Added
