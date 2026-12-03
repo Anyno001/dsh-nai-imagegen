@@ -1202,8 +1202,8 @@ function NaiPanel(props) {
       if (id < 0) {
         setNotice(t('artistSwitchedOffToast'))
       } else {
-        const tagSuffix = Array.isArray(picked?.styleTags) && picked.styleTags.length > 0 ? ` · ${picked.styleTags.slice(0, 2).join(' / ')}` : ''
-        setNotice(`${t('artistPicked')}${picked ? `「${picked.name}」${tagSuffix}` : ''}`)
+        const favSuffix = picked?.folderName ? ` · ★ ${picked.folderName}` : ''
+        setNotice(`${t('artistPicked')}${picked ? `「${picked.name}」${favSuffix}` : ''}`)
       }
     } catch (err) {
       setError(err.message)
@@ -3627,10 +3627,9 @@ function NaiPanel(props) {
                 artists,
                 activeId: activeStyleId,
                 totalCount: artistTotal,
-                styleTags: artistStyleTags,
-                activeStyleTag: artistStyleTag,
-                groups: artistGroupsList.length > 0 ? artistGroupsList : groups,
-                activeGroup: artistGroup,
+                favoriteCount: artistFavCount,
+                folders: artistFolders,
+                activeFolder: artistFolder,
                 busy,
                 compact: true,
                 includeNoneCard: true,
@@ -3641,7 +3640,11 @@ function NaiPanel(props) {
                 },
                 onPreview: openArtistPreview,
                 onPromptCollect: (row) => openArtistCollect([row.id], row.name, row.folderId),
-                onFilterChange: onArtistFilterChange,
+                onFolderQuickSelect: (fid) => {
+                  setArtistFolder(fid)
+                  setArtistSubTab(fid ? 'favorites' : 'all')
+                  loadArtists(artistQuery, '', fid, { styleTag: '' })
+                },
                 onGenerateCover: onGenerateArtistSampleCover,
                 t
               }),
@@ -5537,9 +5540,12 @@ function NaiPanel(props) {
           artistSubTab,
           (nextTab) => {
             setArtistSubTab(nextTab)
+            setArtistGroup('')
+            setArtistStyleTag('')
+            artistStyleTagRef.current = ''
             const nextFolder = nextTab === 'favorites' ? '__favorites__' : ''
             setArtistFolder(nextFolder)
-            loadArtists(artistQuery, artistGroup, nextFolder)
+            loadArtists(artistQuery, '', nextFolder, { styleTag: '' })
           },
           [
             ['all', `${t('artistTabAll')} (${artistTotal})`],
@@ -5554,7 +5560,7 @@ function NaiPanel(props) {
               totalCount: artistFavCount,
               onSelect: (fid) => {
                 setArtistFolder(fid)
-                loadArtists(artistQuery, artistGroup, fid)
+                loadArtists(artistQuery, '', fid, { styleTag: '' })
               },
               onSaveFolder: onSaveArtistFolder,
               onDeleteFolder: onDeleteArtistFolder,
@@ -5564,15 +5570,11 @@ function NaiPanel(props) {
               t
             })
           : null,
-        h('div', { className: 'nai-s-hint' }, `${t('artistCount')} ${artistSubTab === 'favorites' ? artists.length : artistTotal} · ${t('artistCurrent')}：${styleOn ? styleName : t('artistNone')}`),
         h(ArtistGallery, {
           artists,
           activeId: activeStyleId,
           totalCount: artistTotal,
-          styleTags: artistStyleTags,
-          activeStyleTag: artistStyleTag,
-          groups: artistGroupsList.length > 0 ? artistGroupsList : groups,
-          activeGroup: artistGroup,
+          summaryText: `${artistSubTab === 'favorites' ? `${t('favTabCollections')} ${artists.length}` : `${t('artistCount')} ${artistTotal}`} · ${t('artistCurrent')}：${styleOn ? styleName : t('artistNone')}`,
           busy,
           compact: false,
           favoritesView: artistSubTab === 'favorites',
@@ -5583,7 +5585,6 @@ function NaiPanel(props) {
           onPick: onPickArtist,
           onPreview: openArtistPreview,
           onPromptCollect: (row) => openArtistCollect([row.id], row.name, row.folderId),
-          onFilterChange: onArtistFilterChange,
           onGenerateCover: onGenerateArtistSampleCover,
           onDedupe: onDedupeArtists,
           onBatchCollect: (ids) => openArtistCollect(ids, `${ids.length} 条画师串`, ''),

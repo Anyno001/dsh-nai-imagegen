@@ -86,10 +86,10 @@ function ArtistGallery(props) {
     artists = [],
     activeId = -1,
     totalCount = 0,
-    styleTags = [],
-    activeStyleTag = '',
-    groups = [],
-    activeGroup = '',
+    favoriteCount = 0,
+    folders = [],
+    activeFolder = '',
+    summaryText = '',
     busy = '',
     compact = false,
     favoritesView = false,
@@ -100,7 +100,7 @@ function ArtistGallery(props) {
     onPick,
     onPreview,
     onPromptCollect,
-    onFilterChange,
+    onFolderQuickSelect,
     onGenerateCover,
     onDedupe,
     onBatchCollect,
@@ -129,22 +129,11 @@ function ArtistGallery(props) {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
   }
 
-  const emitFilter = (patch) => {
-    if (typeof onFilterChange === 'function') {
-      onFilterChange({
-        styleTag: activeStyleTag,
-        group: activeGroup,
-        ...patch
-      })
-    }
-  }
-
   const hasCoverPic = (row) => Boolean(row.hasThumb || row.hasImage || row.hasCover)
   const canBatch = !compact && Boolean(onBatchDelete || onBatchCollect)
 
   const subtitleOf = (row) => {
     if (!favoritesView && row.folderName) return `★ ${row.folderName}`
-    if (Array.isArray(row.styleTags) && row.styleTags.length > 0) return row.styleTags.slice(0, 2).join(' · ')
     if (row.user) return t('sideArtMine')
     if (row.edited) return t('sideArtEdited')
     return row.topArtists?.[0] || `#${row.id}`
@@ -153,58 +142,61 @@ function ArtistGallery(props) {
   return h(
     'div',
     { className: `nai-s-artgal${compact ? ' is-compact' : ''}` },
-    // ---- Top Filter + Batch + View Switcher Bar ----
+    // ---- Single-line Toolbar (Quick collection filter in compact picker, summary in full view, + tools & view switcher) ----
     h(
       'div',
       { className: 'nai-s-artgal-bar' },
-      styleTags.length > 0
+      compact && onFolderQuickSelect
         ? h(
             'div',
-            { className: 'nai-s-artgal-chips', role: 'group', 'aria-label': t('artistSmartFilter') },
+            { className: 'nai-s-artgal-chips', role: 'group' },
             h(
               'button',
               {
                 type: 'button',
                 className: 'nai-s-chip',
-                'aria-pressed': activeStyleTag === '' ? 'true' : 'false',
-                onClick: () => emitFilter({ styleTag: '' })
+                'aria-pressed': activeFolder === '' ? 'true' : 'false',
+                onClick: () => onFolderQuickSelect('')
               },
               t('sideStyleAll'),
-              !favoritesView ? h('span', { className: 'nai-s-chip-n' }, String(totalCount)) : null
+              h('span', { className: 'nai-s-chip-n' }, String(totalCount))
             ),
-            styleTags.slice(0, compact ? 6 : 10).map((item) =>
-              h(
-                'button',
-                {
-                  key: item.tag,
-                  type: 'button',
-                  className: 'nai-s-chip',
-                  'aria-pressed': activeStyleTag === item.tag ? 'true' : 'false',
-                  onClick: () => emitFilter({ styleTag: activeStyleTag === item.tag ? '' : item.tag })
-                },
-                item.tag,
-                h('span', { className: 'nai-s-chip-n' }, String(item.count))
+            favoriteCount > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'nai-s-chip',
+                    'aria-pressed': activeFolder === '__favorites__' ? 'true' : 'false',
+                    onClick: () => onFolderQuickSelect('__favorites__')
+                  },
+                  `★ ${t('favAllCollections')}`,
+                  h('span', { className: 'nai-s-chip-n' }, String(favoriteCount))
+                )
+              : null,
+            folders
+              .filter((f) => Number(f.count) > 0)
+              .map((f) =>
+                h(
+                  'button',
+                  {
+                    key: f.id,
+                    type: 'button',
+                    className: 'nai-s-chip',
+                    'aria-pressed': activeFolder === f.id ? 'true' : 'false',
+                    onClick: () => onFolderQuickSelect(f.id)
+                  },
+                  `${f.builtin ? '★' : '📁'} ${f.name}`,
+                  h('span', { className: 'nai-s-chip-n' }, String(f.count))
+                )
               )
-            )
           )
-        : h('span', { className: 'nai-s-sp' }),
+        : summaryText
+          ? h('span', { className: 'nai-s-hint', style: { flex: 1, alignSelf: 'center' } }, summaryText)
+          : h('span', { className: 'nai-s-sp' }),
       h(
         'div',
         { className: 'nai-s-artgal-tools' },
-        !favoritesView && groups.length > 1
-          ? h(
-              'select',
-              {
-                className: 'nai-s-in nai-s-artgal-src',
-                'aria-label': t('artistSourceFilter'),
-                title: t('artistSourceFilterHint'),
-                value: activeGroup,
-                onChange: (event) => emitFilter({ group: event.target.value })
-              },
-              h('option', { value: '' }, `${t('artistSourceAll')} (${groups.length})`),
-              groups.map((g) => h('option', { key: g.group, value: g.group }, `${g.group} (${g.count})`))
-            )
-          : null,
         !compact && !favoritesView && onDedupe && totalCount > 1
           ? h(
               'button',
@@ -556,10 +548,8 @@ function ArtistGallery(props) {
                               )
                             : null,
                           row.folderName && !favoritesView
-                            ? h('span', { className: 'nai-s-arttag-mini' }, row.folderName)
-                            : Array.isArray(row.styleTags) && row.styleTags[0]
-                              ? h('span', { className: 'nai-s-arttag-mini' }, row.styleTags[0])
-                              : h('span', { className: 'nai-s-mono nai-s-artid-mini' }, `#${row.id}`),
+                            ? h('span', { className: 'nai-s-arttag-mini' }, `★ ${row.folderName}`)
+                            : h('span', { className: 'nai-s-mono nai-s-artid-mini' }, `#${row.id}`),
                           h('span', { className: 'nai-s-sp' }),
                           onGenerateCover
                             ? h(
@@ -663,10 +653,7 @@ function ArtistGallery(props) {
                           'span',
                           { className: 'nai-s-artlist-row1' },
                           h('b', null, row.name),
-                          row.folderName && !favoritesView ? h('span', { className: 'nai-s-arttag-mini' }, `★ ${row.folderName}`) : null,
-                          Array.isArray(row.styleTags)
-                            ? row.styleTags.slice(0, 2).map((tg) => h('span', { key: tg, className: 'nai-s-arttag-mini' }, tg))
-                            : null
+                          row.folderName && !favoritesView ? h('span', { className: 'nai-s-arttag-mini' }, `★ ${row.folderName}`) : null
                         ),
                         h(
                           'span',
