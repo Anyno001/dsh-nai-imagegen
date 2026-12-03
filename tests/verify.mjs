@@ -2754,14 +2754,62 @@ await check('artists HTTP routes support favorites, styleTag filter, overwrite-o
   const matches = afterDedupe.artists.filter((a) => a.name === '厚涂光影串')
   assert.equal(matches.length, 1, 'only one merged entry should remain for 厚涂光影串')
   assert.equal(matches[0].favorite, true, 'favorite flag must survive deduplication')
+  assert.equal(matches[0].folderId, 'af-default', 'default collection folder af-default is auto-assigned on favorite')
+
+  // Default collection folders (af-default & gf-default) exist out-of-the-box and resist accidental deletion
+  assert.ok(afterDedupe.folders.some((f) => f.id === 'af-default' && f.builtin === true))
+  const delDefaultArtistFolder = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/folders/delete',
+    body: JSON.stringify({ id: 'af-default' })
+  })
+  assert.equal(delDefaultArtistFolder.status, 400)
+
+  const galRes = JSON.parse((await call(handler, { url: '/nai-imagegen/api/gallery?limit=10' })).body)
+  assert.ok(Array.isArray(galRes.folders) && galRes.folders.some((f) => f.id === 'gf-default' && f.builtin === true))
+  const delDefaultGalFolder = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/gallery/folders/delete',
+    body: JSON.stringify({ id: 'gf-default' })
+  })
+  assert.equal(delDefaultGalFolder.status, 400)
+
+  // Batch delete artist strings (both archive entry and user entry) + auto-clear active artistId
+  const water = afterDedupe.artists.find((a) => a.name === '水彩清透串')
+  assert.ok(water, 'second archive artist should exist before batch delete')
+  const extraUser = JSON.parse(
+    (
+      await call(handler, {
+        method: 'POST',
+        url: '/nai-imagegen/api/artists/user/save',
+        body: JSON.stringify({ name: '临时待删自建串', positivePrompt: 'artist:temp_user', negativePrompt: '' })
+      })
+    ).body
+  )
+  await call(handler, { method: 'POST', url: '/nai-imagegen/api/config', body: JSON.stringify({ artistId: water.id }) })
+  const batchDel = await call(handler, {
+    method: 'POST',
+    url: '/nai-imagegen/api/artists/batch-delete',
+    body: JSON.stringify({ ids: [water.id, extraUser.id] })
+  })
+  assert.equal(batchDel.status, 200, batchDel.body)
+  const batchDelBody = JSON.parse(batchDel.body)
+  assert.equal(batchDelBody.deletedCount, 2)
+  assert.equal(batchDelBody.status.artistId, -1, 'active artistId must reset to -1 when batch-deleted')
+  const afterBatch = JSON.parse((await call(handler, { url: '/nai-imagegen/api/artists?limit=100' })).body)
+  assert.equal(afterBatch.artists.some((a) => a.id === water.id || a.id === extraUser.id), false)
+  assert.equal(afterBatch.artists.some((a) => a.id === matches[0].id), true, 'surviving archive ID must not shift')
 })
 
-await check('client bundle includes v1.0.4 pointer-captured viewer zoom/drag, QuotaGauge, 3-view ArtistGallery, and separated ref card', async () => {
+await check('client bundle includes v1.0.4 pointer-captured viewer zoom/drag, QuotaGauge, CollectionPickerModal, and progress bar', async () => {
   const built = await buildClientSource()
   assert.match(built, /function QuotaGauge\(/)
   assert.match(built, /function ArtistGallery\(/)
+  assert.match(built, /function CollectionPickerModal\(/)
   assert.match(built, /nai-s-ref-card/)
-  assert.match(built, /nai-s-render-canvas/)
+  assert.match(built, /nai-s-ldr-ring/)
+  assert.match(built, /nai-s-render-prog/)
+  assert.doesNotMatch(built, /nai-shimmer/)
   assert.match(built, /clampPan\(/)
   assert.match(built, /setPointerCapture/)
   assert.doesNotMatch(built, /replay\(frame,/)

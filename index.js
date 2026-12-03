@@ -100,6 +100,7 @@ import {
   coverFileOf,
   dedupeArtists,
   deleteArtistFolder,
+  deleteArtistsBatch,
   deleteUserArtist,
   loadArtists,
   saveArtistFolder,
@@ -4451,7 +4452,24 @@ export function apply(ctx) {
       if (method === 'POST' && route === '/artists/favorite') {
         const body = await readJsonBody(req)
         const config = await load()
-        return sendJson(res, 200, await toggleArtistFavorite(config, body?.id, body?.favorite))
+        return sendJson(res, 200, await toggleArtistFavorite(config, body?.id, body?.favorite, body?.folderId))
+      }
+
+      if (method === 'POST' && route === '/artists/batch-delete') {
+        const body = await readJsonBody(req)
+        const config = await load()
+        const result = await deleteArtistsBatch(config, body?.ids ?? body?.id)
+        const removedSet = new Set(result.deleted)
+        const patch = {}
+        if (removedSet.has(Number(config.artistId))) patch.artistId = -1
+        const modes = config.modes ?? {}
+        if (Object.values(modes).some((row) => removedSet.has(Number(row?.artistId)))) {
+          patch.modes = Object.fromEntries(
+            Object.entries(modes).map(([mode, row]) => [mode, removedSet.has(Number(row?.artistId)) ? { ...row, artistId: -1 } : row])
+          )
+        }
+        if (Object.keys(patch).length > 0) await save(patch)
+        return sendJson(res, 200, { ...result, status: await statusPayload() })
       }
 
       if (method === 'POST' && route === '/artists/dedupe') {
@@ -4588,22 +4606,31 @@ export function apply(ctx) {
         const folderDoc = await loadGalleryFolders()
         const all = await listImages(outputDir, { limit: Number.MAX_SAFE_INTEGER, extensions: ['.png'], all: true })
         const folders = summarizeGalleryFolders(folderDoc, all.files.map((row) => row.name))
+        const folderNameById = new Map(folders.map((f) => [f.id, f.name]))
+        const favoriteTotal = folders.reduce((sum, f) => sum + (Number(f.count) || 0), 0)
         const filtered = folderFilter === ''
           ? all.files
-          : folderFilter === '__unfiled__'
-            ? all.files.filter((row) => !folderDoc.items[row.name])
-            : all.files.filter((row) => folderDoc.items[row.name] === folderFilter)
+          : folderFilter === '__favorites__'
+            ? all.files.filter((row) => Boolean(folderDoc.items[row.name]))
+            : folderFilter === '__unfiled__'
+              ? all.files.filter((row) => !folderDoc.items[row.name])
+              : all.files.filter((row) => folderDoc.items[row.name] === folderFilter)
         const slice = filtered.slice(offset, offset + limit)
-        const withMeta = (await withRenderMeta(outputDir, slice)).map((row) => ({
-          ...row,
-          folderId: folderDoc.items[row.name] ?? ''
-        }))
+        const withMeta = (await withRenderMeta(outputDir, slice)).map((row) => {
+          const fid = folderDoc.items[row.name] ?? ''
+          return {
+            ...row,
+            folderId: fid,
+            folderName: fid ? (folderNameById.get(fid) ?? '') : ''
+          }
+        })
         return sendJson(res, 200, {
           outputDir,
           files: withMeta,
           folders,
           total: filtered.length,
           allTotal: all.total,
+          favoriteTotal,
           offset,
           hasMore: offset + slice.length < filtered.length
         })

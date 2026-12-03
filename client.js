@@ -124,9 +124,9 @@ window.__ModuleLoader__.load({
     }
     __modules["./components/artist-gallery.js"] = function(require, exports, module) {
       /**
-       * Multi-view Artist String Gallery (`poster` | `grid` | `list`) with smart style-tag
-       * organization, favorites (`★`), coverless editorial poster fallback, 1-click sample cover
-       * generation, and 1-click duplicate cleanup.
+       * Multi-view Artist String Browser (`card` | `grid` | `list`) with smart style-tag
+       * filters, collection folder picker integration, 1-click sample cover generation,
+       * 1-click deduplication, and batch multi-select (batch collect / uncollect / delete).
        */
       const React = require('react')
       const h = React.createElement
@@ -136,11 +136,12 @@ window.__ModuleLoader__.load({
       function readSavedView() {
         try {
           const v = typeof localStorage !== 'undefined' ? localStorage.getItem(VIEW_STORAGE_KEY) : null
-          if (v === 'poster' || v === 'grid' || v === 'list') return v
+          if (v === 'poster' || v === 'card') return 'card'
+          if (v === 'grid' || v === 'list') return v
         } catch {
           /* ignore */
         }
-        return 'poster'
+        return 'card'
       }
 
       function saveView(mode) {
@@ -149,13 +150,6 @@ window.__ModuleLoader__.load({
         } catch {
           /* ignore */
         }
-      }
-
-      function hashHue(text) {
-        const s = String(text ?? '').trim()
-        let hash = 0
-        for (const ch of s) hash = (hash * 31 + ch.codePointAt(0)) >>> 0
-        return hash % 360
       }
 
       function monogramOf(name) {
@@ -168,7 +162,7 @@ window.__ModuleLoader__.load({
       }
 
       function ViewIcon({ mode }) {
-        if (mode === 'poster') {
+        if (mode === 'card') {
           return h(
             'svg',
             { width: 13, height: 13, viewBox: '0 0 14 14', fill: 'none', 'aria-hidden': 'true' },
@@ -198,32 +192,17 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Editorial typography poster fallback for artist strings without a sample image.
+       * Quiet, clean monochrome placeholder when an artist string has no sample image yet.
        */
-      function EditorialPosterArt({ row }) {
-        const hue = hashHue(row.name)
+      function PlainCardFallback({ row }) {
         const topList = Array.isArray(row.topArtists) && row.topArtists.length > 0 ? row.topArtists : []
-        const tags = Array.isArray(row.styleTags) ? row.styleTags.slice(0, 2) : []
+        const previewText = topList.length > 0 ? topList.join(', ') : String(row.snippet ?? '').slice(0, 72)
         return h(
           'span',
-          { className: 'nai-s-artposter-fallback', style: { '--hue': hue } },
-          h('span', { className: 'nai-s-artposter-wm', 'aria-hidden': 'true' }, monogramOf(row.name)),
-          topList.length > 0
-            ? h(
-                'span',
-                { className: 'nai-s-artposter-authors nai-s-mono' },
-                topList.slice(0, 3).map((a, idx) => h('span', { key: idx, className: 'nai-s-artposter-author' }, a))
-              )
-            : row.snippet
-              ? h('span', { className: 'nai-s-artposter-snip nai-s-mono' }, String(row.snippet).slice(0, 72))
-              : null,
-          tags.length > 0
-            ? h(
-                'span',
-                { className: 'nai-s-artposter-tags' },
-                tags.map((tg) => h('i', { key: tg }, tg))
-              )
-            : null
+          { className: 'nai-s-artcard-plain' },
+          previewText
+            ? h('span', { className: 'nai-s-artcard-plain-snip nai-s-mono' }, previewText)
+            : h('span', { className: 'nai-s-artcard-plain-mono' }, monogramOf(row.name))
         )
       }
 
@@ -232,38 +211,53 @@ window.__ModuleLoader__.load({
           artists = [],
           activeId = -1,
           totalCount = 0,
-          favoriteCount = 0,
           styleTags = [],
           activeStyleTag = '',
-          favoriteOnly = false,
           groups = [],
           activeGroup = '',
-          folders = [],
           busy = '',
           compact = false,
+          favoritesView = false,
           includeNoneCard = false,
+          confirmKey = '',
+          confirmThen,
           artistThumb,
           onPick,
           onPreview,
-          onToggleFavorite,
+          onPromptCollect,
           onFilterChange,
           onGenerateCover,
-          onAssignFolder,
           onDedupe,
+          onBatchCollect,
+          onBatchUncollect,
+          onBatchDelete,
           t = (k) => k
         } = props
 
         const [viewMode, setViewMode] = React.useState(readSavedView)
+        const [selecting, setSelecting] = React.useState(false)
+        const [selectedIds, setSelectedIds] = React.useState([])
+
+        // Clear stale selections if items disappear or view switches
+        React.useEffect(() => {
+          if (!selecting) return
+          const present = new Set(artists.map((r) => r.id))
+          setSelectedIds((prev) => prev.filter((id) => present.has(id)))
+        }, [artists, selecting])
+
         const changeView = (mode) => {
           setViewMode(mode)
           saveView(mode)
+        }
+
+        const toggleSelectOne = (id) => {
+          setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
         }
 
         const emitFilter = (patch) => {
           if (typeof onFilterChange === 'function') {
             onFilterChange({
               styleTag: activeStyleTag,
-              favoriteOnly,
               group: activeGroup,
               ...patch
             })
@@ -271,59 +265,58 @@ window.__ModuleLoader__.load({
         }
 
         const hasCoverPic = (row) => Boolean(row.hasThumb || row.hasImage || row.hasCover)
-        const isAllSmart = !favoriteOnly && activeStyleTag === ''
+        const canBatch = !compact && Boolean(onBatchDelete || onBatchCollect)
+
+        const subtitleOf = (row) => {
+          if (!favoritesView && row.folderName) return `★ ${row.folderName}`
+          if (Array.isArray(row.styleTags) && row.styleTags.length > 0) return row.styleTags.slice(0, 2).join(' · ')
+          if (row.user) return t('sideArtMine')
+          if (row.edited) return t('sideArtEdited')
+          return row.topArtists?.[0] || `#${row.id}`
+        }
 
         return h(
           'div',
           { className: `nai-s-artgal${compact ? ' is-compact' : ''}` },
-          // ---- Top Smart Filter + View Switcher Bar ----
+          // ---- Top Filter + Batch + View Switcher Bar ----
           h(
             'div',
             { className: 'nai-s-artgal-bar' },
-            h(
-              'div',
-              { className: 'nai-s-artgal-chips', role: 'group', 'aria-label': t('artistSmartFilter') },
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'nai-s-chip',
-                  'aria-pressed': isAllSmart ? 'true' : 'false',
-                  onClick: () => emitFilter({ favoriteOnly: false, styleTag: '' })
-                },
-                t('sideStyleAll'),
-                h('span', { className: 'nai-s-chip-n' }, String(totalCount))
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'nai-s-chip',
-                  'aria-pressed': favoriteOnly ? 'true' : 'false',
-                  onClick: () => emitFilter({ favoriteOnly: !favoriteOnly })
-                },
-                `★ ${t('artistFavorites')}`,
-                favoriteCount > 0 ? h('span', { className: 'nai-s-chip-n' }, String(favoriteCount)) : null
-              ),
-              styleTags.slice(0, compact ? 6 : 12).map((item) =>
-                h(
-                  'button',
-                  {
-                    key: item.tag,
-                    type: 'button',
-                    className: 'nai-s-chip',
-                    'aria-pressed': activeStyleTag === item.tag ? 'true' : 'false',
-                    onClick: () => emitFilter({ styleTag: activeStyleTag === item.tag ? '' : item.tag })
-                  },
-                  item.tag,
-                  h('span', { className: 'nai-s-chip-n' }, String(item.count))
+            styleTags.length > 0
+              ? h(
+                  'div',
+                  { className: 'nai-s-artgal-chips', role: 'group', 'aria-label': t('artistSmartFilter') },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'nai-s-chip',
+                      'aria-pressed': activeStyleTag === '' ? 'true' : 'false',
+                      onClick: () => emitFilter({ styleTag: '' })
+                    },
+                    t('sideStyleAll'),
+                    !favoritesView ? h('span', { className: 'nai-s-chip-n' }, String(totalCount)) : null
+                  ),
+                  styleTags.slice(0, compact ? 6 : 10).map((item) =>
+                    h(
+                      'button',
+                      {
+                        key: item.tag,
+                        type: 'button',
+                        className: 'nai-s-chip',
+                        'aria-pressed': activeStyleTag === item.tag ? 'true' : 'false',
+                        onClick: () => emitFilter({ styleTag: activeStyleTag === item.tag ? '' : item.tag })
+                      },
+                      item.tag,
+                      h('span', { className: 'nai-s-chip-n' }, String(item.count))
+                    )
+                  )
                 )
-              )
-            ),
+              : h('span', { className: 'nai-s-sp' }),
             h(
               'div',
               { className: 'nai-s-artgal-tools' },
-              groups.length > 1
+              !favoritesView && groups.length > 1
                 ? h(
                     'select',
                     {
@@ -337,7 +330,7 @@ window.__ModuleLoader__.load({
                     groups.map((g) => h('option', { key: g.group, value: g.group }, `${g.group} (${g.count})`))
                   )
                 : null,
-              !compact && onDedupe && totalCount > 1
+              !compact && !favoritesView && onDedupe && totalCount > 1
                 ? h(
                     'button',
                     {
@@ -352,11 +345,27 @@ window.__ModuleLoader__.load({
                     busy === 'artist-dedupe' ? t('artistDeduping') : t('artistDedupeBtn')
                   )
                 : null,
+              canBatch && artists.length > 0
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'nai-s-btn',
+                      'data-size': 's',
+                      'aria-pressed': selecting ? 'true' : 'false',
+                      onClick: () => {
+                        setSelecting((on) => !on)
+                        setSelectedIds([])
+                      }
+                    },
+                    selecting ? t('sideCancel') : t('sideSelect')
+                  )
+                : null,
               h(
                 'div',
                 { className: 'nai-s-viewseg', role: 'group', 'aria-label': t('artistViewMode') },
                 [
-                  ['poster', t('artistViewPoster')],
+                  ['card', t('artistViewCard')],
                   ['grid', t('artistViewGrid')],
                   ['list', t('artistViewList')]
                 ].map(([mode, label]) =>
@@ -378,8 +387,84 @@ window.__ModuleLoader__.load({
             )
           ),
 
+          // ---- Batch Selection Action Bar ----
+          selecting
+            ? h(
+                'div',
+                { className: 'nai-s-row nai-s-batchbar' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'nai-s-btn',
+                    'data-kind': 'ghost',
+                    'data-size': 's',
+                    onClick: () =>
+                      setSelectedIds(selectedIds.length === artists.length ? [] : artists.map((r) => r.id))
+                  },
+                  selectedIds.length === artists.length ? t('batchClearSel') : t('sideSelectAll')
+                ),
+                h('span', { className: 'nai-s-hint nai-s-mono' }, `${selectedIds.length} / ${artists.length}`),
+                h('span', { className: 'nai-s-sp' }),
+                onBatchCollect
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'nai-s-btn',
+                        'data-size': 's',
+                        disabled: selectedIds.length === 0 || busy !== '',
+                        onClick: () => onBatchCollect(selectedIds)
+                      },
+                      `★ ${t('favBatchCollectBtn')}`
+                    )
+                  : null,
+                favoritesView && onBatchUncollect
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'nai-s-btn',
+                        'data-kind': 'ghost',
+                        'data-size': 's',
+                        disabled: selectedIds.length === 0 || busy !== '',
+                        onClick: async () => {
+                          await onBatchUncollect(selectedIds)
+                          setSelectedIds([])
+                        }
+                      },
+                      t('favRemoveShort')
+                    )
+                  : null,
+                onBatchDelete
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'nai-s-btn',
+                        'data-kind': 'danger',
+                        'data-size': 's',
+                        disabled: selectedIds.length === 0 || busy === 'artist-batch-del',
+                        onClick: () => {
+                          const act = async () => {
+                            await onBatchDelete(selectedIds)
+                            setSelectedIds([])
+                            setSelecting(false)
+                          }
+                          if (confirmThen) confirmThen('art:batch-del', act)
+                          else act()
+                        }
+                      },
+                      confirmKey === 'art:batch-del'
+                        ? t('sideConfirmDelete')
+                        : `${t('sideDeleteSelected')} ${selectedIds.length}`
+                    )
+                  : null
+              )
+            : null,
+
           // ---- Empty states ----
-          totalCount === 0
+          totalCount === 0 && !favoritesView
             ? h(
                 'div',
                 { className: 'nai-s-stack' },
@@ -387,16 +472,16 @@ window.__ModuleLoader__.load({
                 h('code', { className: 'nai-s-cmd' }, 'node import-artists.mjs <画师串.json> [更多.json …]')
               )
             : artists.length === 0 && !includeNoneCard
-              ? h('div', { className: 'nai-s-empty' }, t('sideStyleEmpty'))
-              : // ---- View 1: Poster Cards (3:4 full-bleed photo + scrim + overlaid title) ----
-                viewMode === 'poster'
+              ? h('div', { className: 'nai-s-empty' }, favoritesView ? t('favArtistEmpty') : t('sideStyleEmpty'))
+              : // ---- View 1: Photo Card (`大图`: photo background + overlaid caption, or clean neutral card when coverless) ----
+                viewMode === 'card'
                 ? h(
                     'div',
                     { className: `nai-s-artposters${compact ? ' is-compact' : ''}`, role: 'listbox', 'aria-label': t('artist') },
-                    includeNoneCard
+                    includeNoneCard && !selecting
                       ? h(
                           'div',
-                          { className: 'nai-s-stylecard nai-s-artcard', 'data-selected': activeId < 0 ? '1' : undefined },
+                          { className: 'nai-s-stylecard nai-s-artcard', 'data-plain': '1', 'data-selected': activeId < 0 ? '1' : undefined },
                           h(
                             'button',
                             {
@@ -408,13 +493,13 @@ window.__ModuleLoader__.load({
                               onClick: () => onPick && onPick(-1)
                             },
                             h('span', { className: 'nai-s-stylecard-art' }, h('span', { className: 'nai-s-swatch', 'data-blank': '1' }, '∅')),
-                            h('span', { className: 'nai-s-stylecard-scrim' }),
-                            h('span', { className: 'nai-s-stylecard-text' }, h('span', { className: 'nai-s-stylecard-name' }, t('sideStyleOff')))
+                            h('span', { className: 'nai-s-stylecard-text nai-s-artcard-plain-text' }, h('span', { className: 'nai-s-stylecard-name' }, t('sideStyleOff')))
                           )
                         )
                       : null,
                     artists.map((row, at) => {
                       const selected = activeId === row.id
+                      const checked = selecting && selectedIds.includes(row.id)
                       const coverGenBusy = busy === `artcover:${row.id}`
                       const hasPic = hasCoverPic(row)
                       return h(
@@ -422,9 +507,10 @@ window.__ModuleLoader__.load({
                         {
                           key: row.id,
                           className: 'nai-s-stylecard nai-s-artcard',
-                          'data-selected': selected ? '1' : undefined,
+                          'data-plain': hasPic ? undefined : '1',
+                          'data-selected': (selecting ? checked : selected) ? '1' : undefined,
                           'data-busy': coverGenBusy ? '1' : undefined,
-                          style: { animationDelay: `${Math.min(at, 10) * 18}ms` }
+                          style: { animationDelay: `${Math.min(at, 10) * 16}ms` }
                         },
                         h(
                           'button',
@@ -433,99 +519,98 @@ window.__ModuleLoader__.load({
                             role: 'option',
                             className: 'nai-s-stylecard-pick',
                             title: `${row.name}${row.snippet ? `\n${row.snippet}` : ''}`,
-                            'aria-selected': selected ? 'true' : 'false',
-                            disabled: busy === `artist:${row.id}`,
-                            onClick: () => onPick && onPick(row.id)
+                            'aria-selected': (selecting ? checked : selected) ? 'true' : 'false',
+                            disabled: !selecting && busy === `artist:${row.id}`,
+                            onClick: () => {
+                              if (selecting) toggleSelectOne(row.id)
+                              else if (onPick) onPick(row.id)
+                            }
                           },
                           h(
                             'span',
                             { className: 'nai-s-stylecard-art' },
                             hasPic && artistThumb
                               ? h('img', { src: artistThumb(row.id, row.coverVersion), alt: '', loading: 'lazy' })
-                              : h(EditorialPosterArt, { row })
+                              : h(PlainCardFallback, { row })
                           ),
-                          h('span', { className: 'nai-s-stylecard-scrim' }),
-                          selected ? h('span', { className: 'nai-s-artcard-active' }, `✓ ${t('artistActiveBadge')}`) : null,
+                          hasPic ? h('span', { className: 'nai-s-stylecard-scrim' }) : null,
+                          !selecting && selected ? h('span', { className: 'nai-s-artcard-active' }, `✓ ${t('artistActiveBadge')}`) : null,
                           h(
                             'span',
-                            { className: 'nai-s-stylecard-text' },
+                            { className: `nai-s-stylecard-text${hasPic ? '' : ' nai-s-artcard-plain-text'}` },
                             h('span', { className: 'nai-s-stylecard-name' }, row.name),
-                            h(
-                              'span',
-                              { className: 'nai-s-stylecard-meta' },
-                              Array.isArray(row.styleTags) && row.styleTags.length > 0
-                                ? row.styleTags.slice(0, 2).join(' · ')
-                                : row.user
-                                  ? t('sideArtMine')
-                                  : row.edited
-                                    ? t('sideArtEdited')
-                                    : row.topArtists?.[0] || `#${row.id}`
-                            )
+                            h('span', { className: 'nai-s-stylecard-meta' }, subtitleOf(row))
                           )
                         ),
-                        // Top-left favorite star
-                        onToggleFavorite
+                        selecting
                           ? h(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'nai-s-artcard-fav',
-                                'data-on': row.favorite ? '1' : undefined,
-                                'aria-label': t('artistFavoriteToggle'),
-                                title: t('artistFavoriteToggle'),
-                                onClick: (event) => {
-                                  event.stopPropagation()
-                                  onToggleFavorite(row.id, !row.favorite)
-                                }
-                              },
-                              row.favorite ? '★' : '☆'
+                              'span',
+                              { className: 'nai-s-gal-check', 'data-on': checked ? '1' : undefined, style: { pointerEvents: 'none' } },
+                              checked ? '✓' : ''
                             )
-                          : null,
-                        // Top-right actions: zoom preview (if has cover) + 1-click generate sample cover
-                        h(
-                          'div',
-                          { className: 'nai-s-artcard-acts' },
-                          onGenerateCover
+                          : onPromptCollect
                             ? h(
                                 'button',
                                 {
                                   type: 'button',
-                                  className: 'nai-s-artcard-act',
-                                  disabled: busy !== '',
-                                  title: hasPic ? t('artistRegenCoverHint') : t('artistGenCoverHint'),
+                                  className: `nai-s-artcard-fav${hasPic ? '' : ' is-plain'}`,
+                                  'data-on': row.favorite ? '1' : undefined,
+                                  'aria-label': t('artistFavoriteToggle'),
+                                  title: row.folderName ? `★ ${row.folderName}` : t('artistFavoriteToggle'),
                                   onClick: (event) => {
                                     event.stopPropagation()
-                                    onGenerateCover(row)
+                                    onPromptCollect(row)
                                   }
                                 },
-                                coverGenBusy ? '…' : '✦'
+                                row.favorite ? '★' : '☆'
                               )
                             : null,
-                          hasPic && onPreview
-                            ? h(
-                                'button',
-                                {
-                                  type: 'button',
-                                  className: 'nai-s-artcard-act',
-                                  title: t('sideStylePreview'),
-                                  onClick: (event) => {
-                                    event.stopPropagation()
-                                    onPreview(row.id)
-                                  }
-                                },
-                                '⤢'
-                              )
-                            : null
-                        )
+                        !selecting
+                          ? h(
+                              'div',
+                              { className: `nai-s-artcard-acts${hasPic ? '' : ' is-plain'}` },
+                              onGenerateCover
+                                ? h(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'nai-s-artcard-act',
+                                      disabled: busy !== '',
+                                      title: hasPic ? t('artistRegenCoverHint') : t('artistGenCoverHint'),
+                                      onClick: (event) => {
+                                        event.stopPropagation()
+                                        onGenerateCover(row)
+                                      }
+                                    },
+                                    coverGenBusy ? '…' : '✦'
+                                  )
+                                : null,
+                              hasPic && onPreview
+                                ? h(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'nai-s-artcard-act',
+                                      title: t('sideStylePreview'),
+                                      onClick: (event) => {
+                                        event.stopPropagation()
+                                        onPreview(row.id)
+                                      }
+                                    },
+                                    '⤢'
+                                  )
+                                : null
+                            )
+                          : null
                       )
                     })
                   )
-                : // ---- View 2: Clean Grid Cards (thumb top + clear text body below) ----
+                : // ---- View 2: Grid (`网格`: image above + text below) ----
                   viewMode === 'grid'
                   ? h(
                       'div',
                       { className: `nai-s-artgrid${compact ? ' is-compact' : ''}`, role: 'listbox', 'aria-label': t('artist') },
-                      includeNoneCard
+                      includeNoneCard && !selecting
                         ? h(
                             'button',
                             {
@@ -540,25 +625,32 @@ window.__ModuleLoader__.load({
                         : null,
                       artists.map((row) => {
                         const selected = activeId === row.id
+                        const checked = selecting && selectedIds.includes(row.id)
                         const hasPic = hasCoverPic(row)
                         const coverGenBusy = busy === `artcover:${row.id}`
                         return h(
                           'div',
-                          { key: row.id, className: 'nai-s-artgrid-card', 'data-selected': selected ? '1' : undefined },
+                          { key: row.id, className: 'nai-s-artgrid-card', 'data-selected': (selecting ? checked : selected) ? '1' : undefined },
                           h(
                             'button',
                             {
                               type: 'button',
                               className: 'nai-s-artgrid-main',
-                              disabled: busy === `artist:${row.id}`,
-                              onClick: () => onPick && onPick(row.id)
+                              disabled: !selecting && busy === `artist:${row.id}`,
+                              onClick: () => {
+                                if (selecting) toggleSelectOne(row.id)
+                                else if (onPick) onPick(row.id)
+                              }
                             },
                             h(
                               'div',
                               { className: 'nai-s-artgrid-thumb' },
                               hasPic && artistThumb
                                 ? h('img', { src: artistThumb(row.id, row.coverVersion), alt: '', loading: 'lazy' })
-                                : h(EditorialPosterArt, { row })
+                                : h(PlainCardFallback, { row }),
+                              selecting
+                                ? h('span', { className: 'nai-s-gal-check', 'data-on': checked ? '1' : undefined }, checked ? '✓' : '')
+                                : null
                             ),
                             h(
                               'div',
@@ -571,60 +663,64 @@ window.__ModuleLoader__.load({
                               )
                             )
                           ),
-                          h(
-                            'div',
-                            { className: 'nai-s-artgrid-foot' },
-                            onToggleFavorite
-                              ? h(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    className: 'nai-s-artlist-icon',
-                                    'data-on': row.favorite ? '1' : undefined,
-                                    title: t('artistFavoriteToggle'),
-                                    onClick: () => onToggleFavorite(row.id, !row.favorite)
-                                  },
-                                  row.favorite ? '★' : '☆'
-                                )
-                              : null,
-                            Array.isArray(row.styleTags) && row.styleTags[0]
-                              ? h('span', { className: 'nai-s-arttag-mini' }, row.styleTags[0])
-                              : h('span', { className: 'nai-s-mono nai-s-artid-mini' }, `#${row.id}`),
-                            h('span', { className: 'nai-s-sp' }),
-                            onGenerateCover
-                              ? h(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    className: 'nai-s-artlist-icon',
-                                    disabled: busy !== '',
-                                    title: hasPic ? t('artistRegenCoverHint') : t('artistGenCoverHint'),
-                                    onClick: () => onGenerateCover(row)
-                                  },
-                                  coverGenBusy ? '…' : '✦'
-                                )
-                              : null,
-                            hasPic && onPreview
-                              ? h(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    className: 'nai-s-artlist-icon',
-                                    title: t('sideStylePreview'),
-                                    onClick: () => onPreview(row.id)
-                                  },
-                                  '⤢'
-                                )
-                              : null
-                          )
+                          !selecting
+                            ? h(
+                                'div',
+                                { className: 'nai-s-artgrid-foot' },
+                                onPromptCollect
+                                  ? h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        className: 'nai-s-artlist-icon',
+                                        'data-on': row.favorite ? '1' : undefined,
+                                        title: row.folderName ? `★ ${row.folderName}` : t('artistFavoriteToggle'),
+                                        onClick: () => onPromptCollect(row)
+                                      },
+                                      row.favorite ? '★' : '☆'
+                                    )
+                                  : null,
+                                row.folderName && !favoritesView
+                                  ? h('span', { className: 'nai-s-arttag-mini' }, row.folderName)
+                                  : Array.isArray(row.styleTags) && row.styleTags[0]
+                                    ? h('span', { className: 'nai-s-arttag-mini' }, row.styleTags[0])
+                                    : h('span', { className: 'nai-s-mono nai-s-artid-mini' }, `#${row.id}`),
+                                h('span', { className: 'nai-s-sp' }),
+                                onGenerateCover
+                                  ? h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        className: 'nai-s-artlist-icon',
+                                        disabled: busy !== '',
+                                        title: hasPic ? t('artistRegenCoverHint') : t('artistGenCoverHint'),
+                                        onClick: () => onGenerateCover(row)
+                                      },
+                                      coverGenBusy ? '…' : '✦'
+                                    )
+                                  : null,
+                                hasPic && onPreview
+                                  ? h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        className: 'nai-s-artlist-icon',
+                                        title: t('sideStylePreview'),
+                                        onClick: () => onPreview(row.id)
+                                      },
+                                      '⤢'
+                                    )
+                                  : null
+                              )
+                            : null
                         )
                       })
                     )
-                  : // ---- View 3: Enhanced Compact List ----
+                  : // ---- View 3: Compact List (`列表`) ----
                     h(
                       'div',
                       { className: 'nai-s-artists nai-s-artlist' },
-                      includeNoneCard
+                      includeNoneCard && !selecting
                         ? h(
                             'button',
                             {
@@ -639,37 +735,52 @@ window.__ModuleLoader__.load({
                         : null,
                       artists.map((row) => {
                         const selected = activeId === row.id
+                        const checked = selecting && selectedIds.includes(row.id)
                         const hasPic = hasCoverPic(row)
                         const coverGenBusy = busy === `artcover:${row.id}`
                         return h(
                           'div',
                           { key: row.id, className: 'nai-s-artist-wrap' },
-                          onToggleFavorite
+                          selecting
                             ? h(
                                 'button',
                                 {
                                   type: 'button',
                                   className: 'nai-s-artlist-fav',
-                                  'data-on': row.favorite ? '1' : undefined,
-                                  title: t('artistFavoriteToggle'),
-                                  onClick: () => onToggleFavorite(row.id, !row.favorite)
+                                  'data-on': checked ? '1' : undefined,
+                                  onClick: () => toggleSelectOne(row.id)
                                 },
-                                row.favorite ? '★' : '☆'
+                                checked ? '☑' : '☐'
                               )
-                            : null,
+                            : onPromptCollect
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'nai-s-artlist-fav',
+                                    'data-on': row.favorite ? '1' : undefined,
+                                    title: row.folderName ? `★ ${row.folderName}` : t('artistFavoriteToggle'),
+                                    onClick: () => onPromptCollect(row)
+                                  },
+                                  row.favorite ? '★' : '☆'
+                                )
+                              : null,
                           h(
                             'button',
                             {
                               type: 'button',
                               className: 'nai-s-artist',
                               title: `${row.name}${row.snippet ? `\n${row.snippet}` : ''}`,
-                              'aria-pressed': selected ? 'true' : 'false',
-                              disabled: busy === `artist:${row.id}`,
-                              onClick: () => onPick && onPick(row.id)
+                              'aria-pressed': (selecting ? checked : selected) ? 'true' : 'false',
+                              disabled: !selecting && busy === `artist:${row.id}`,
+                              onClick: () => {
+                                if (selecting) toggleSelectOne(row.id)
+                                else if (onPick) onPick(row.id)
+                              }
                             },
                             hasPic && artistThumb
                               ? h('img', { src: artistThumb(row.id, row.coverVersion), alt: '', loading: 'lazy' })
-                              : h('span', { className: 'nai-s-swatch', style: { '--hue': hashHue(row.name) } }, monogramOf(row.name)),
+                              : h('span', { className: 'nai-s-swatch', 'data-blank': '1' }, monogramOf(row.name)),
                             h(
                               'span',
                               { className: 'nai-s-artist-name' },
@@ -677,6 +788,7 @@ window.__ModuleLoader__.load({
                                 'span',
                                 { className: 'nai-s-artlist-row1' },
                                 h('b', null, row.name),
+                                row.folderName && !favoritesView ? h('span', { className: 'nai-s-arttag-mini' }, `★ ${row.folderName}`) : null,
                                 Array.isArray(row.styleTags)
                                   ? row.styleTags.slice(0, 2).map((tg) => h('span', { key: tg, className: 'nai-s-arttag-mini' }, tg))
                                   : null
@@ -688,7 +800,7 @@ window.__ModuleLoader__.load({
                               )
                             )
                           ),
-                          onGenerateCover
+                          !selecting && onGenerateCover
                             ? h(
                                 'button',
                                 {
@@ -699,20 +811,6 @@ window.__ModuleLoader__.load({
                                   onClick: () => onGenerateCover(row)
                                 },
                                 coverGenBusy ? '…' : '✦'
-                              )
-                            : null,
-                          !compact && folders.length > 0 && onAssignFolder
-                            ? h(
-                                'select',
-                                {
-                                  className: 'nai-s-in nai-s-artist-folder-sel',
-                                  'aria-label': t('folderAssignLabel'),
-                                  title: t('folderAssignLabel'),
-                                  value: row.folderId ?? '',
-                                  onChange: (event) => onAssignFolder([row.id], event.target.value)
-                                },
-                                h('option', { value: '' }, '—'),
-                                folders.map((f) => h('option', { key: f.id, value: f.id }, f.name))
                               )
                             : null
                         )
@@ -1056,31 +1154,27 @@ window.__ModuleLoader__.load({
       const h = React.createElement
 
       /**
-       * Reusable virtual folder filter & management bar for Gallery and Artists.
+       * Reusable virtual folder / favorites collection bar for Gallery and Artists.
        *
-       * Props:
-       *   folders        - [{ id, name, count }]
-       *   active         - '' (all) | '__unfiled__' | folderId
-       *   onSelect       - (folderId) => void
-       *   onSaveFolder   - ({ id?, name }) => Promise<void>
-       *   onDeleteFolder - (id) => Promise<void>
-       *   confirmKey     - string
-       *   confirmThen    - (key, fn) => void
-       *   busy           - boolean
-       *   t              - i18n lookup
+       * When `favoritesMode === true`, renders as a dedicated Favorites Collection bar:
+       *   - First chip is `★ 全部收藏` (`__favorites__`), no `未分类` chip
+       *   - Built-in default folder (`builtin === true`) hides the delete (`×`) button
        */
       function FolderBar({
         folders = [],
         active = '',
+        favoritesMode = false,
+        totalCount = null,
         onSelect,
         onSaveFolder,
         onDeleteFolder,
         confirmKey = '',
         confirmThen,
         busy = false,
-        t
+        t = (k) => k
       }) {
         const [editing, setEditing] = React.useState(null) // null | { id?, name }
+        const allKey = favoritesMode ? '__favorites__' : ''
         const current = folders.find((f) => f.id === active) ?? null
 
         const submit = async (event) => {
@@ -1102,12 +1196,13 @@ window.__ModuleLoader__.load({
               {
                 type: 'button',
                 className: 'nai-s-chip',
-                'aria-pressed': active === '' ? 'true' : 'false',
-                onClick: () => onSelect('')
+                'aria-pressed': active === allKey ? 'true' : 'false',
+                onClick: () => onSelect(allKey)
               },
-              t('folderAll')
+              favoritesMode ? `★ ${t('favAllCollections')}` : t('folderAll'),
+              favoritesMode && totalCount !== null ? h('span', { className: 'nai-s-chip-n' }, String(totalCount)) : null
             ),
-            folders.length > 0
+            !favoritesMode && folders.length > 0
               ? h(
                   'button',
                   {
@@ -1129,7 +1224,7 @@ window.__ModuleLoader__.load({
                   'aria-pressed': active === folder.id ? 'true' : 'false',
                   onClick: () => onSelect(folder.id)
                 },
-                `📁 ${folder.name}`,
+                `${folder.builtin ? '★' : '📁'} ${folder.name}`,
                 h('span', { className: 'nai-s-chip-n' }, String(folder.count ?? 0))
               )
             ),
@@ -1139,10 +1234,10 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'nai-s-chip nai-s-chip-add',
                 disabled: busy,
-                title: t('folderNew'),
+                title: t('favFolderNew'),
                 onClick: () => setEditing(editing && !editing.id ? null : { name: '' })
               },
-              `＋ ${t('folderNewShort')}`
+              `＋ ${t('favFolderNewShort')}`
             ),
             current !== null
               ? h(
@@ -1159,7 +1254,7 @@ window.__ModuleLoader__.load({
                   '✎'
                 )
               : null,
-            current !== null
+            current !== null && !current.builtin
               ? h(
                   'button',
                   {
@@ -1183,7 +1278,7 @@ window.__ModuleLoader__.load({
                   className: 'nai-s-in',
                   style: { flex: 1, width: 'auto' },
                   autoFocus: true,
-                  placeholder: t('folderNamePh'),
+                  placeholder: t('favFolderNamePh'),
                   value: editing.name,
                   onChange: (event) => setEditing({ ...editing, name: event.target.value })
                 }),
@@ -1202,7 +1297,132 @@ window.__ModuleLoader__.load({
         )
       }
 
-      module.exports = { FolderBar }
+      /**
+       * Compact modal prompting which Favorites Collection folder to save an artist string
+       * or gallery image (or batch selection) into, with 1-click default folder, custom folders,
+       * inline quick-create, and uncollect option.
+       */
+      function CollectionPickerModal({
+        target = null,
+        folders = [],
+        busy = false,
+        onPickFolder,
+        onCreateAndPick,
+        onClose,
+        t = (k) => k
+      }) {
+        const [newName, setNewName] = React.useState('')
+
+        React.useEffect(() => {
+          setNewName('')
+          if (!target) return undefined
+          const onKey = (event) => {
+            if (event.key === 'Escape') onClose && onClose()
+          }
+          window.addEventListener('keydown', onKey)
+          return () => window.removeEventListener('keydown', onKey)
+        }, [target, onClose])
+
+        if (!target) return null
+
+        const currentId = String(target.currentFolderId ?? '')
+        const submitNew = async (event) => {
+          event.preventDefault()
+          const trimmed = newName.trim()
+          if (!trimmed || !onCreateAndPick) return
+          await onCreateAndPick(trimmed)
+          setNewName('')
+        }
+
+        return h(
+          'div',
+          {
+            className: 'nai-s-modal-backdrop',
+            onPointerDown: (event) => {
+              if (event.target === event.currentTarget && onClose) onClose()
+            }
+          },
+          h(
+            'div',
+            { className: 'nai-s-modal nai-s-colmodal', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('favPickTitle') },
+            h(
+              'div',
+              { className: 'nai-s-modal-head' },
+              h(
+                'div',
+                { style: { flex: 1, minWidth: 0 } },
+                h('strong', { style: { display: 'block', fontSize: 13.5 } }, t('favPickTitle')),
+                target.title
+                  ? h('span', { className: 'nai-s-hint', style: { display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, target.title)
+                  : null
+              ),
+              h(
+                'button',
+                { type: 'button', className: 'nai-s-btn', 'data-kind': 'ghost', 'data-size': 's', onClick: onClose },
+                '✕'
+              )
+            ),
+            h(
+              'div',
+              { className: 'nai-s-colmodal-list' },
+              folders.map((folder) => {
+                const isCurrent = currentId !== '' && currentId === folder.id
+                return h(
+                  'button',
+                  {
+                    key: folder.id,
+                    type: 'button',
+                    className: 'nai-s-colmodal-item',
+                    'data-active': isCurrent ? '1' : undefined,
+                    disabled: busy,
+                    onClick: () => onPickFolder && onPickFolder(folder.id)
+                  },
+                  h('span', { className: 'nai-s-colmodal-ico' }, folder.builtin ? '★' : '📁'),
+                  h('span', { className: 'nai-s-colmodal-name' }, folder.name),
+                  isCurrent ? h('span', { className: 'nai-s-colmodal-cur' }, `✓ ${t('favCurrentFolder')}`) : null,
+                  h('span', { className: 'nai-s-mono nai-s-colmodal-cnt' }, String(folder.count ?? 0))
+                )
+              })
+            ),
+            h(
+              'form',
+              { className: 'nai-s-colmodal-new', onSubmit: submitNew },
+              h('input', {
+                className: 'nai-s-in',
+                style: { flex: 1, width: 'auto' },
+                placeholder: t('favNewAndSavePh'),
+                value: newName,
+                onChange: (event) => setNewName(event.target.value)
+              }),
+              h(
+                'button',
+                { type: 'submit', className: 'nai-s-btn', 'data-kind': 'primary', 'data-size': 's', disabled: busy || newName.trim() === '' },
+                t('favNewAndSaveBtn')
+              )
+            ),
+            currentId !== ''
+              ? h(
+                  'div',
+                  { className: 'nai-s-colmodal-foot' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'nai-s-btn',
+                      'data-kind': 'danger',
+                      'data-size': 's',
+                      disabled: busy,
+                      onClick: () => onPickFolder && onPickFolder('')
+                    },
+                    t('favRemoveBtn')
+                  )
+                )
+              : null
+          )
+        )
+      }
+
+      module.exports = { FolderBar, CollectionPickerModal }
 
     }
     __modules["./components/gallery-inspector.js"] = function(require, exports, module) {
@@ -4300,7 +4520,8 @@ window.__ModuleLoader__.load({
             artistDedupeDone: 'Deduplicated artist library — merged',
             artistDedupeClean: 'No duplicate artist strings found',
             artistViewMode: 'Switch view',
-            artistViewPoster: 'Poster',
+            artistViewCard: 'Cards',
+            artistViewPoster: 'Cards',
             artistViewGrid: 'Grid',
             artistViewList: 'List',
             artistActiveBadge: 'Active',
@@ -4315,7 +4536,27 @@ window.__ModuleLoader__.load({
             renderStageDetail: 'Refining lighting, shading & fine details…',
             renderStageQueue: 'Upstream queue is busy — still rendering…',
             renderStageStream: 'Streaming lossless PNG image data…',
-            renderDoneToast: 'Render complete'
+            renderDoneToast: 'Render complete',
+            favTabHistory: 'History',
+            favTabCollections: 'Collections',
+            artistTabAll: 'All Artists',
+            favAllCollections: 'All Saved',
+            favFolderNew: 'New collection',
+            favFolderNewShort: 'Collection',
+            favFolderNamePh: 'Collection name, e.g. Favorites / Portraits…',
+            favPickTitle: 'Save to Collection',
+            favCurrentFolder: 'Saved here',
+            favNewAndSavePh: 'New collection name…',
+            favNewAndSaveBtn: 'Create & Save',
+            favRemoveBtn: 'Remove from collections',
+            favRemoveShort: 'Uncollect',
+            favBatchCollectBtn: 'Collect…',
+            favSavedToast: 'Saved to',
+            favRemovedToast: 'Removed from collections',
+            favArtistEmpty: 'No artist strings in this collection yet. Click ☆ in All Artists to save here.',
+            favGalleryEmpty: 'No works in this collection yet. Click ☆ in History or batch-select to collect.',
+            batchClearSel: 'Deselect all',
+            artistBatchDeleted: 'Deleted artist strings'
           }
 
     }
@@ -5062,7 +5303,8 @@ window.__ModuleLoader__.load({
             artistDedupeDone: '已完成去重整理，合并重复项',
             artistDedupeClean: '画师库很整洁，未发现重复项',
             artistViewMode: '切换视图',
-            artistViewPoster: '海报',
+            artistViewCard: '大图',
+            artistViewPoster: '大图',
             artistViewGrid: '网格',
             artistViewList: '列表',
             artistActiveBadge: '使用中',
@@ -5077,7 +5319,27 @@ window.__ModuleLoader__.load({
             renderStageDetail: '正在刻画光影层次与细节质感…',
             renderStageQueue: '云端队列较忙，仍在持续绘制中…',
             renderStageStream: '正在接收原图无损数据流…',
-            renderDoneToast: '绘制完成'
+            renderDoneToast: '绘制完成',
+            favTabHistory: '历史生图',
+            favTabCollections: '收藏夹',
+            artistTabAll: '全部画师',
+            favAllCollections: '全部收藏',
+            favFolderNew: '新建收藏夹',
+            favFolderNewShort: '新建收藏夹',
+            favFolderNamePh: '收藏夹名称，例如：常用厚涂 / 壁纸精选…',
+            favPickTitle: '收藏到哪个收藏夹',
+            favCurrentFolder: '当前所在',
+            favNewAndSavePh: '输入名称新建收藏夹并存入…',
+            favNewAndSaveBtn: '新建并存入',
+            favRemoveBtn: '移出收藏夹（取消收藏）',
+            favRemoveShort: '移出收藏',
+            favBatchCollectBtn: '收藏到…',
+            favSavedToast: '已收藏到',
+            favRemovedToast: '已移出收藏夹',
+            favArtistEmpty: '当前收藏夹还没有画师串，在「全部画师」里点 ☆ 或批量选择即可加入。',
+            favGalleryEmpty: '当前收藏夹还没有作品，在「历史生图」里点 ☆ 或批量选择即可加入。',
+            batchClearSel: '取消全选',
+            artistBatchDeleted: '已删除画师串'
           }
 
     }
@@ -5264,7 +5526,7 @@ window.__ModuleLoader__.load({
       const { PromptTokenBar } = require('./components/prompt-tools.js')
       const { SessionTimeline } = require('./components/session-timeline.js')
       const { GalleryInspector } = require('./components/gallery-inspector.js')
-      const { FolderBar } = require('./components/folder-bar.js')
+      const { FolderBar, CollectionPickerModal } = require('./components/folder-bar.js')
       const { PreciseRefCard } = require('./components/precise-ref.js')
       const { AspectRatioPicker } = require('./components/aspect-picker.js')
       const { QuotaGauge, QuotaList } = require('./components/quota-gauge.js')
@@ -5367,6 +5629,11 @@ window.__ModuleLoader__.load({
         artistFavOnlyRef.current = artistFavOnly
         const [stylePulse, setStylePulse] = React.useState(false)
         const [freshShotName, setFreshShotName] = React.useState('')
+        const [artistSubTab, setArtistSubTab] = React.useState('all') // 'all' | 'favorites'
+        const [gallerySubTab, setGallerySubTab] = React.useState('history') // 'history' | 'favorites'
+        const [galleryAllTotal, setGalleryAllTotal] = React.useState(0)
+        const [galleryFavTotal, setGalleryFavTotal] = React.useState(0)
+        const [collectTarget, setCollectTarget] = React.useState(null)
         const [artistFolders, setArtistFolders] = React.useState([])
         const [artistFolder, setArtistFolder] = React.useState('')
         const artistFolderRef = React.useRef('')
@@ -6262,7 +6529,8 @@ window.__ModuleLoader__.load({
           try {
             const body = await api('/artists/folders/delete', { method: 'POST', body: JSON.stringify({ id }) })
             setArtistFolders(body.folders ?? [])
-            const nextFolder = artistFolderRef.current === id ? '' : artistFolderRef.current
+            const fallback = artistSubTab === 'favorites' ? '__favorites__' : ''
+            const nextFolder = artistFolderRef.current === id ? fallback : artistFolderRef.current
             setArtistFolder(nextFolder)
             await loadArtists(artistQuery, artistGroup, nextFolder)
           } catch (err) {
@@ -6277,8 +6545,102 @@ window.__ModuleLoader__.load({
           try {
             const body = await api('/artists/folders/assign', { method: 'POST', body: JSON.stringify({ ids, folderId }) })
             setArtistFolders(body.folders ?? [])
+            if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
             await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
-            pushToast(t('folderMoved'), 'ok')
+            pushToast(folderId === '' ? t('favRemovedToast') : t('folderMoved'), 'ok')
+          } catch (err) {
+            setError(routeError(err))
+          } finally {
+            setBusy('')
+          }
+        }
+        const onBatchDeleteArtists = async (ids) => {
+          if (!Array.isArray(ids) || ids.length === 0) return
+          setBusy('artist-batch-del')
+          setError('')
+          try {
+            const body = await api('/artists/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) })
+            if (body.status) setStatus(body.status)
+            else await refreshStatus()
+            if (Array.isArray(body.folders)) setArtistFolders(body.folders)
+            if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
+            await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+            setNotice(`${t('artistBatchDeleted')} ${body.deletedCount ?? ids.length}`)
+          } catch (err) {
+            setError(routeError(err))
+          } finally {
+            setBusy('')
+          }
+        }
+
+        const openArtistCollect = (ids, title, currentFolderId = '') => {
+          const cleanIds = (Array.isArray(ids) ? ids : [ids]).filter((x) => Number.isInteger(Number(x)))
+          if (cleanIds.length === 0) return
+          setCollectTarget({ kind: 'artist', ids: cleanIds, title, currentFolderId })
+        }
+        const openGalleryCollect = (names, title, currentFolderId = '') => {
+          const cleanNames = (Array.isArray(names) ? names : [names]).filter(Boolean)
+          if (cleanNames.length === 0) return
+          setCollectTarget({ kind: 'gallery', names: cleanNames, title, currentFolderId })
+        }
+        const onConfirmCollectFolder = async (folderId) => {
+          if (!collectTarget) return
+          const cur = collectTarget
+          setBusy('collect')
+          setError('')
+          try {
+            if (cur.kind === 'artist') {
+              const body = await api('/artists/folders/assign', { method: 'POST', body: JSON.stringify({ ids: cur.ids, folderId }) })
+              const list = body.folders ?? artistFolders
+              setArtistFolders(list)
+              if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
+              await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+              const folderName = list.find((f) => f.id === folderId)?.name ?? ''
+              pushToast(folderId === '' ? t('favRemovedToast') : `${t('favSavedToast')}「${folderName}」`, 'ok')
+            } else {
+              const body = await api('/gallery/folders/assign', { method: 'POST', body: JSON.stringify({ names: cur.names, folderId }) })
+              const list = body.folders ?? galleryFolders
+              setGalleryFolders(list)
+              setGallerySel([])
+              await loadGallery(0, false, galleryFolderRef.current)
+              const folderName = list.find((f) => f.id === folderId)?.name ?? ''
+              pushToast(folderId === '' ? t('favRemovedToast') : `${t('favSavedToast')}「${folderName}」`, 'ok')
+            }
+            setCollectTarget(null)
+          } catch (err) {
+            setError(routeError(err))
+          } finally {
+            setBusy('')
+          }
+        }
+        const onCreateAndCollectFolder = async (folderName) => {
+          if (!collectTarget) return
+          const cur = collectTarget
+          setBusy('collect')
+          setError('')
+          try {
+            if (cur.kind === 'artist') {
+              const saved = await api('/artists/folders/save', { method: 'POST', body: JSON.stringify({ name: folderName }) })
+              const fid = saved.folder?.id
+              if (fid) {
+                const body = await api('/artists/folders/assign', { method: 'POST', body: JSON.stringify({ ids: cur.ids, folderId: fid }) })
+                setArtistFolders(body.folders ?? saved.folders ?? [])
+                if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
+                await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+                pushToast(`${t('favSavedToast')}「${saved.folder.name}」`, 'ok')
+              }
+            } else {
+              const saved = await api('/gallery/folders/save', { method: 'POST', body: JSON.stringify({ name: folderName }) })
+              const fid = saved.folder?.id
+              if (fid) {
+                const body = await api('/gallery/folders/assign', { method: 'POST', body: JSON.stringify({ names: cur.names, folderId: fid }) })
+                setGalleryFolders(body.folders ?? saved.folders ?? [])
+                setGallerySel([])
+                await loadGallery(0, false, galleryFolderRef.current)
+                pushToast(`${t('favSavedToast')}「${saved.folder.name}」`, 'ok')
+              }
+            }
+            setCollectTarget(null)
           } catch (err) {
             setError(routeError(err))
           } finally {
@@ -6944,6 +7306,8 @@ window.__ModuleLoader__.load({
             })
             if (Array.isArray(body.folders)) setGalleryFolders(body.folders)
             setGalleryTotal(Number(body.total ?? files.length) || 0)
+            setGalleryAllTotal(Number(body.allTotal ?? body.total ?? files.length) || 0)
+            setGalleryFavTotal(Number(body.favoriteTotal ?? 0) || 0)
             setGalleryStats(await api('/gallery/stats').catch(() => null))
           } catch (err) {
             setError(routeError(err))
@@ -6971,7 +7335,8 @@ window.__ModuleLoader__.load({
           try {
             const body = await api('/gallery/folders/delete', { method: 'POST', body: JSON.stringify({ id }) })
             setGalleryFolders(body.folders ?? [])
-            const nextFolder = galleryFolderRef.current === id ? '' : galleryFolderRef.current
+            const fallback = gallerySubTab === 'favorites' ? '__favorites__' : ''
+            const nextFolder = galleryFolderRef.current === id ? fallback : galleryFolderRef.current
             setGalleryFolder(nextFolder)
             await loadGallery(0, false, nextFolder)
           } catch (err) {
@@ -8770,13 +9135,10 @@ window.__ModuleLoader__.load({
                       artists,
                       activeId: activeStyleId,
                       totalCount: artistTotal,
-                      favoriteCount: artistFavCount,
                       styleTags: artistStyleTags,
                       activeStyleTag: artistStyleTag,
-                      favoriteOnly: artistFavOnly,
                       groups: artistGroupsList.length > 0 ? artistGroupsList : groups,
                       activeGroup: artistGroup,
-                      folders: artistFolders,
                       busy,
                       compact: true,
                       includeNoneCard: true,
@@ -8786,7 +9148,7 @@ window.__ModuleLoader__.load({
                         if (id >= 0) setStylePickerOpen(false)
                       },
                       onPreview: openArtistPreview,
-                      onToggleFavorite: onToggleArtistFavorite,
+                      onPromptCollect: (row) => openArtistCollect([row.id], row.name, row.folderId),
                       onFilterChange: onArtistFilterChange,
                       onGenerateCover: onGenerateArtistSampleCover,
                       t
@@ -8805,6 +9167,13 @@ window.__ModuleLoader__.load({
           // its index card moves to 设置 with a note on how to fill it.
           const hasBooks = (libInfo?.indexed ?? status?.libraries ?? []).some((row) => Number(row?.entries) > 0)
           const elapsed = busySince > 0 ? Math.max(0, Math.round((Date.now() - busySince) / 1000)) : 0
+          const estRenderSec = Math.max(8, Math.round(((Number(status?.steps) || 28) / 28) * 11))
+          const renderPct =
+            renderProgress && renderProgress.received > 0
+              ? renderProgress.total > 0
+                ? 82 + Math.min(18, Math.round((renderProgress.received / renderProgress.total) * 18))
+                : 90
+              : Math.max(6, Math.min(82, Math.round(82 * (1 - Math.exp(-(elapsed + 0.5) / (estRenderSec * 0.65))))))
           const renderStageText = String(busy).startsWith('artcover:')
             ? t('artistGenCoverRunning')
             : renderProgress && renderProgress.received > 0
@@ -10009,25 +10378,24 @@ window.__ModuleLoader__.load({
                         className: 'nai-s-render-canvas',
                         style: { aspectRatio: `${Number(renderSize.width) || 832} / ${Number(renderSize.height) || 1216}` }
                       },
+                      h(
+                        'svg',
+                        { className: 'nai-s-ldr-ring', viewBox: '0 0 40 40', 'aria-hidden': 'true' },
+                        h('circle', { className: 'nai-s-ldr-track', cx: 20, cy: 20, r: 16 }),
+                        h('circle', { className: 'nai-s-ldr-car', cx: 20, cy: 20, r: 16 })
+                      ),
                       h('div', { className: 'nai-s-render-stage' }, renderStageText),
                       h(
                         'div',
-                        { className: 'nai-s-render-meta nai-s-mono' },
-                        h('span', null, `${elapsed}s`),
-                        h('span', null, `${renderSize.width ?? 832}×${renderSize.height ?? 1216}`),
-                        styleOn && styleName ? h('span', null, `· ${styleName}`) : null
+                        { className: 'nai-s-render-prog' },
+                        h('div', { className: 'nai-s-render-bar' }, h('span', { style: { width: `${renderPct}%` } })),
+                        h(
+                          'div',
+                          { className: 'nai-s-render-meta nai-s-mono' },
+                          h('span', null, `${renderPct}%`),
+                          h('span', null, `${renderSize.width ?? 832}×${renderSize.height ?? 1216} · ${elapsed}s`)
+                        )
                       ),
-                      renderProgress && renderProgress.received > 0
-                        ? h(
-                            'div',
-                            { className: 'nai-s-render-bar' },
-                            h('span', {
-                              style: {
-                                width: renderProgress.total > 0 ? `${Math.min(100, Math.round((renderProgress.received / renderProgress.total) * 100))}%` : '65%'
-                              }
-                            })
-                          )
-                        : null,
                       btn(t('sideCancel'), onCancelRender, { kind: 'ghost', size: 's' })
                     )
                   : shots.length === 0
@@ -10673,43 +11041,62 @@ window.__ModuleLoader__.load({
                     )
                   )
                 : null,
-              h(FolderBar, {
-                folders: artistFolders,
-                active: artistFolder,
-                onSelect: (fid) => {
-                  setArtistFolder(fid)
-                  loadArtists(artistQuery, artistGroup, fid)
+              seg(
+                artistSubTab,
+                (nextTab) => {
+                  setArtistSubTab(nextTab)
+                  const nextFolder = nextTab === 'favorites' ? '__favorites__' : ''
+                  setArtistFolder(nextFolder)
+                  loadArtists(artistQuery, artistGroup, nextFolder)
                 },
-                onSaveFolder: onSaveArtistFolder,
-                onDeleteFolder: onDeleteArtistFolder,
-                confirmKey,
-                confirmThen,
-                busy: busy === 'artist-folder',
-                t
-              }),
-              h('div', { className: 'nai-s-hint' }, `${t('artistCount')} ${artistTotal} · ${t('artistCurrent')}：${styleOn ? styleName : t('artistNone')}`),
+                [
+                  ['all', `${t('artistTabAll')} (${artistTotal})`],
+                  ['favorites', `★ ${t('favTabCollections')}${artistFavCount > 0 ? ` (${artistFavCount})` : ''}`]
+                ]
+              ),
+              artistSubTab === 'favorites'
+                ? h(FolderBar, {
+                    folders: artistFolders,
+                    active: artistFolder || '__favorites__',
+                    favoritesMode: true,
+                    totalCount: artistFavCount,
+                    onSelect: (fid) => {
+                      setArtistFolder(fid)
+                      loadArtists(artistQuery, artistGroup, fid)
+                    },
+                    onSaveFolder: onSaveArtistFolder,
+                    onDeleteFolder: onDeleteArtistFolder,
+                    confirmKey,
+                    confirmThen,
+                    busy: busy === 'artist-folder',
+                    t
+                  })
+                : null,
+              h('div', { className: 'nai-s-hint' }, `${t('artistCount')} ${artistSubTab === 'favorites' ? artists.length : artistTotal} · ${t('artistCurrent')}：${styleOn ? styleName : t('artistNone')}`),
               h(ArtistGallery, {
                 artists,
                 activeId: activeStyleId,
                 totalCount: artistTotal,
-                favoriteCount: artistFavCount,
                 styleTags: artistStyleTags,
                 activeStyleTag: artistStyleTag,
-                favoriteOnly: artistFavOnly,
                 groups: artistGroupsList.length > 0 ? artistGroupsList : groups,
                 activeGroup: artistGroup,
-                folders: artistFolders,
                 busy,
                 compact: false,
+                favoritesView: artistSubTab === 'favorites',
                 includeNoneCard: false,
+                confirmKey,
+                confirmThen,
                 artistThumb,
                 onPick: onPickArtist,
                 onPreview: openArtistPreview,
-                onToggleFavorite: onToggleArtistFavorite,
+                onPromptCollect: (row) => openArtistCollect([row.id], row.name, row.folderId),
                 onFilterChange: onArtistFilterChange,
                 onGenerateCover: onGenerateArtistSampleCover,
-                onAssignFolder: onAssignArtistFolder,
                 onDedupe: onDedupeArtists,
+                onBatchCollect: (ids) => openArtistCollect(ids, `${ids.length} 条画师串`, ''),
+                onBatchUncollect: (ids) => onAssignArtistFolder(ids, ''),
+                onBatchDelete: onBatchDeleteArtists,
                 t
               }),
             ),
@@ -10945,21 +11332,39 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'nai-s-split-left' },
-                h(FolderBar, {
-                  folders: galleryFolders,
-                  active: galleryFolder,
-                  onSelect: (fid) => {
-                    setGalleryFolder(fid)
+                seg(
+                  gallerySubTab,
+                  (nextTab) => {
+                    setGallerySubTab(nextTab)
+                    const nextFolder = nextTab === 'favorites' ? '__favorites__' : ''
+                    setGalleryFolder(nextFolder)
                     setGallerySel([])
-                    loadGallery(0, false, fid)
+                    loadGallery(0, false, nextFolder)
                   },
-                  onSaveFolder: onSaveGalleryFolder,
-                  onDeleteFolder: onDeleteGalleryFolder,
-                  confirmKey,
-                  confirmThen,
-                  busy: busy === 'gallery',
-                  t
-                }),
+                  [
+                    ['history', `${t('favTabHistory')}${galleryAllTotal > 0 ? ` (${galleryAllTotal})` : ''}`],
+                    ['favorites', `★ ${t('favTabCollections')}${galleryFavTotal > 0 ? ` (${galleryFavTotal})` : ''}`]
+                  ]
+                ),
+                gallerySubTab === 'favorites'
+                  ? h(FolderBar, {
+                      folders: galleryFolders,
+                      active: galleryFolder || '__favorites__',
+                      favoritesMode: true,
+                      totalCount: galleryFavTotal,
+                      onSelect: (fid) => {
+                        setGalleryFolder(fid)
+                        setGallerySel([])
+                        loadGallery(0, false, fid)
+                      },
+                      onSaveFolder: onSaveGalleryFolder,
+                      onDeleteFolder: onDeleteGalleryFolder,
+                      confirmKey,
+                      confirmThen,
+                      busy: busy === 'gallery',
+                      t
+                    })
+                  : null,
                 h(
                   'div',
                   { className: 'nai-s-row' },
@@ -10973,28 +11378,26 @@ window.__ModuleLoader__.load({
                 gallerySelecting
                   ? h(
                       'div',
-                      { className: 'nai-s-row' },
-                      btn(t('sideSelectAll'), () => setGallerySel((galleryList ?? []).map((file) => file.name)), { kind: 'ghost', size: 's' }),
-                      galleryFolders.length > 0
-                        ? h(
-                            'select',
-                            {
-                              className: 'nai-s-in',
-                              style: { width: 'auto', height: 26 },
-                              disabled: gallerySel.length === 0 || busy === 'gallery',
-                              value: '__placeholder__',
-                              onChange: (event) => {
-                                const val = event.target.value
-                                if (val === '__placeholder__') return
-                                onAssignGalleryFolder(gallerySel, val)
-                              }
-                            },
-                            h('option', { value: '__placeholder__' }, t('folderMoveTo')),
-                            h('option', { value: '' }, t('folderUnfiled')),
-                            galleryFolders.map((f) => h('option', { key: f.id, value: f.id }, `📁 ${f.name}`))
+                      { className: 'nai-s-row nai-s-batchbar' },
+                      btn(
+                        gallerySel.length === (galleryList ?? []).length && gallerySel.length > 0 ? t('batchClearSel') : t('sideSelectAll'),
+                        () => setGallerySel(gallerySel.length === (galleryList ?? []).length ? [] : (galleryList ?? []).map((file) => file.name)),
+                        { kind: 'ghost', size: 's' }
+                      ),
+                      h('span', { className: 'nai-s-hint nai-s-mono' }, `${gallerySel.length} / ${(galleryList ?? []).length}`),
+                      h('span', { className: 'nai-s-sp' }),
+                      btn(
+                        `★ ${t('favBatchCollectBtn')}`,
+                        () => openGalleryCollect(gallerySel, `${gallerySel.length} 张作品`, ''),
+                        { size: 's', disabled: gallerySel.length === 0 || busy === 'gallery' }
+                      ),
+                      gallerySubTab === 'favorites'
+                        ? btn(
+                            t('favRemoveShort'),
+                            () => onAssignGalleryFolder(gallerySel, ''),
+                            { kind: 'ghost', size: 's', disabled: gallerySel.length === 0 || busy === 'gallery' }
                           )
                         : null,
-                      h('span', { className: 'nai-s-sp' }),
                       btn(confirmKey === 'gal:sel' ? t('sideConfirmDelete') : `${t('sideDeleteSelected')} ${gallerySel.length}`, () => confirmThen('gal:sel', () => deleteRenders(gallerySel).catch(() => {})), {
                         kind: 'danger',
                         size: 's',
@@ -11005,7 +11408,7 @@ window.__ModuleLoader__.load({
                 galleryList === null
                   ? h('p', { className: 'nai-s-hint' }, t('loading'))
                   : galleryList.length === 0
-                    ? h('div', { className: 'nai-s-empty' }, t('sideGalleryEmptyAll'))
+                    ? h('div', { className: 'nai-s-empty' }, gallerySubTab === 'favorites' ? t('favGalleryEmpty') : t('sideGalleryEmptyAll'))
                     : h(VirtualGrid, {
                         items: galleryList,
                         minItemWidth: 92,
@@ -11015,30 +11418,52 @@ window.__ModuleLoader__.load({
                         renderItem: (file) => {
                           const chosen = gallerySel.includes(file.name)
                           const isInspected = !gallerySelecting && inspectedFile?.name === file.name
+                          const isFav = Boolean(file.folderId)
                           return h(
-                            'button',
+                            'div',
                             {
                               key: file.name,
-                              type: 'button',
-                              className: 'nai-s-shot nai-s-gal-tile',
-                              title: file.name,
+                              className: 'nai-s-shot nai-s-gal-tile nai-s-gal-tile-wrap',
                               'data-inspected': isInspected ? '1' : undefined,
-                              'aria-pressed': gallerySelecting ? (chosen ? 'true' : 'false') : undefined,
-                              onClick: () => {
-                                if (gallerySelecting) {
-                                  setGallerySel((list) => (list.includes(file.name) ? list.filter((name) => name !== file.name) : [...list, file.name]))
-                                } else if (props.layout === 'side' || (typeof window !== 'undefined' && window.innerWidth < 920)) {
-                                  openViewer(file.name, galleryList)
-                                } else {
-                                  setGalleryInspectName(file.name)
+                              'aria-pressed': gallerySelecting ? (chosen ? 'true' : 'false') : undefined
+                            },
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'nai-s-gal-tile-btn',
+                                title: file.folderName ? `${file.name} · ★ ${file.folderName}` : file.name,
+                                onClick: () => {
+                                  if (gallerySelecting) {
+                                    setGallerySel((list) => (list.includes(file.name) ? list.filter((name) => name !== file.name) : [...list, file.name]))
+                                  } else if (props.layout === 'side' || (typeof window !== 'undefined' && window.innerWidth < 920)) {
+                                    openViewer(file.name, galleryList)
+                                  } else {
+                                    setGalleryInspectName(file.name)
+                                  }
+                                },
+                                onDoubleClick: () => {
+                                  if (!gallerySelecting) openViewer(file.name, galleryList)
                                 }
                               },
-                              onDoubleClick: () => {
-                                if (!gallerySelecting) openViewer(file.name, galleryList)
-                              }
-                            },
-                            h('img', { src: fileUrl(file.name), alt: '', loading: 'lazy', [IMG_ATTR]: '1', 'data-nai-name': file.name, 'data-nai-kind': 'gallery' }),
-                            gallerySelecting ? h('span', { className: 'nai-s-gal-check', 'data-on': chosen ? '1' : undefined }, chosen ? '✓' : '') : null
+                              h('img', { src: fileUrl(file.name), alt: '', loading: 'lazy', [IMG_ATTR]: '1', 'data-nai-name': file.name, 'data-nai-kind': 'gallery' })
+                            ),
+                            gallerySelecting
+                              ? h('span', { className: 'nai-s-gal-check', 'data-on': chosen ? '1' : undefined, style: { pointerEvents: 'none' } }, chosen ? '✓' : '')
+                              : h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'nai-s-gal-fav',
+                                    'data-on': isFav ? '1' : undefined,
+                                    title: file.folderName ? `★ ${file.folderName}` : t('favPickTitle'),
+                                    onClick: (event) => {
+                                      event.stopPropagation()
+                                      openGalleryCollect([file.name], file.name, file.folderId)
+                                    }
+                                  },
+                                  isFav ? '★' : '☆'
+                                )
                           )
                         }
                       }),
@@ -11909,6 +12334,15 @@ window.__ModuleLoader__.load({
             h('datalist', { id: 'nai-s-models' }, MODELS.map((name) => h('option', { key: name, value: name }))),
             sourcePickerModal,
             galleryPickerModal,
+            h(CollectionPickerModal, {
+              target: collectTarget,
+              folders: collectTarget?.kind === 'gallery' ? galleryFolders : artistFolders,
+              busy: busy === 'collect',
+              onPickFolder: onConfirmCollectFolder,
+              onCreateAndPick: onCreateAndCollectFolder,
+              onClose: () => setCollectTarget(null),
+              t
+            }),
             h(CommandPalette, { open: cmdOpen, onClose: () => setCmdOpen(false), commands: paletteCommands, t }),
             h(ToastStack, { toasts, onDismiss: dismissToast })
           )
@@ -11921,7 +12355,7 @@ window.__ModuleLoader__.load({
 
     }
     __modules["./styles/side.css"] = function(_require, _exports, module) {
-      module.exports = ".nai-s{--ink:var(--dsw-alias-label-primary,#0f1115);--ink2:var(--dsw-alias-label-secondary,#61666b);--ink3:var(--dsw-alias-label-tertiary,#81858c);--ink4:var(--dsw-alias-label-caption,#adb2b8);--line:var(--dsw-alias-border-l2,rgba(0,0,0,.1));--line-soft:var(--dsw-alias-border-l1,rgba(0,0,0,.04));--line-strong:var(--dsw-alias-border-l4,rgba(0,0,0,.16));--paper:var(--dsw-alias-bg-layer-1,#fff);--wash:var(--dsw-alias-bg-module-platform,#f5f6f7);--bg:var(--paper);--bg2:var(--wash);--hover:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));--press:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));--primary:var(--dsw-alias-brand-primary,#0f1115);--on-primary:var(--dsw-alias-label-primary-foreground,#fff);--ok:#1f9d55;--warn:#c27c0e;--bad:#d93025;--r-sm:var(--dsw-radius-sm,8px);--r-md:var(--dsw-radius-md,12px);--mono:var(--dsw-font-markdown-code-font-family,\"SF Mono\",Consolas,monospace);--focus:0 0 0 2px var(--paper),0 0 0 4px var(--ink3);display:flex;flex-direction:column;height:100%;min-height:0;font-size:13px;line-height:1.5;color:var(--ink);background:var(--paper)}\n.nai-s *{box-sizing:border-box}\n.nai-s [hidden]{display:none!important}\n.nai-s-head{flex:none;border-bottom:1px solid var(--line-soft)}\n.nai-s-status{display:flex;align-items:center;gap:8px;width:100%;padding:10px 14px 4px;border:0;background:none;color:var(--ink2);font:inherit;font-size:11.5px;letter-spacing:.01em;text-align:left;cursor:pointer}\n.nai-s-status:hover .nai-s-status-txt{color:var(--ink)}\n.nai-s-status:focus-visible{outline:none;box-shadow:var(--focus);border-radius:var(--r-sm)}\n.nai-s-status-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-mono{font-family:var(--mono);font-size:11.5px;letter-spacing:-.01em}\n.nai-s-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--ink4)}\n.nai-s-dot[data-ok=\"1\"]{background:var(--ok)}\n.nai-s-dot[data-ok=\"0\"]{background:var(--bad)}\n.nai-s-dot[data-ok=\"w\"]{background:var(--warn)}\n.nai-s-nav{display:flex;gap:2px;padding:4px 10px 0}\n.nai-s-tab{position:relative;flex:1;padding:9px 4px 10px;border:0;background:none;color:var(--ink3);font:inherit;font-size:13px;cursor:pointer;border-radius:var(--r-sm) var(--r-sm) 0 0}\n.nai-s-tab:hover{color:var(--ink)}\n.nai-s-tab[aria-selected=\"true\"]{color:var(--ink);font-weight:600}\n.nai-s-tab[aria-selected=\"true\"]::after{content:\"\";position:absolute;left:22%;right:22%;bottom:-1px;height:2px;border-radius:2px;background:var(--ink)}\n.nai-s-tab:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-flash{display:flex;gap:8px;align-items:flex-start;margin:8px 14px 0;padding:8px 11px;border-radius:var(--r-md);font-size:12px;line-height:1.5;word-break:break-word}\n.nai-s-flash[data-tone=\"bad\"]{background:color-mix(in srgb,var(--bad) 9%,transparent);color:var(--bad)}\n.nai-s-flash[data-tone=\"ok\"]{background:color-mix(in srgb,var(--ok) 10%,transparent);color:var(--ok)}\n.nai-s-flash>span{flex:1}\n.nai-s-flash>button{flex:none;border:0;background:none;color:inherit;font:inherit;cursor:pointer;opacity:.7;padding:0 2px}\n.nai-s-body{flex:1;min-height:0;overflow-y:auto;padding:14px 14px 34px;scrollbar-gutter:stable}\n/* 插件页位置：自适应宽度。窄窗口等同于侧栏；宽窗口放宽容器并加列。 */\n.nai-s-page{height:100%;width:100%;max-width:clamp(720px,94vw,1120px);margin:0 auto;border-left:1px solid var(--line-soft);border-right:1px solid var(--line-soft);background:var(--paper)}\n.nai-s-page .nai-s-body{padding:16px 22px 44px}\n.nai-s-page .nai-s-row{gap:12px}\n.nai-s-page .nai-s-pane,.nai-s-page .nai-s-stack{gap:12px}\n@media (min-width:1100px){\n  .nai-s-page{max-width:1240px}\n  .nai-s-page .nai-s-grid{grid-template-columns:repeat(3,minmax(0,1fr))}\n  .nai-s-page .nai-s-body{padding:18px 26px 48px}\n  /* 宽屏下导航不拉成一整排巨大的页签，靠左紧凑排列。 */\n  .nai-s-page .nai-s-nav{justify-content:flex-start;padding-left:14px}\n  .nai-s-page .nai-s-tab{flex:0 0 auto;padding-left:16px;padding-right:16px}\n}\n@media (min-width:1440px){\n  .nai-s-page{max-width:1520px}\n  .nai-s-page .nai-s-grid{grid-template-columns:repeat(4,minmax(0,1fr))}\n  .nai-s-page .nai-s-body{padding:20px 30px 56px}\n}\n.nai-s-pane{display:flex;flex-direction:column;gap:12px}\n.nai-s-stack{display:flex;flex-direction:column;gap:12px}\n.nai-s-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-sp{flex:1}\n.nai-s-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px}\n.nai-s-grid>.nai-s-wide{grid-column:1/-1}\n.nai-s-field{display:flex;flex-direction:column;gap:4px;min-width:0}\n.nai-s-label{font-size:11px;font-weight:500;letter-spacing:.04em;color:var(--ink3)}\n.nai-s-hint{margin:0;font-size:11.5px;line-height:1.55;color:var(--ink3)}\n.nai-s-hint code,.nai-s-cmd{font-family:var(--mono);font-size:11.5px}\n.nai-s-cmd{display:block;padding:7px 9px;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);user-select:all;word-break:break-all}\n.nai-s-path{font-family:var(--mono);font-size:11px;color:var(--ink3);word-break:break-all}\n.nai-s-in{width:100%;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font:inherit;font-size:13px;outline:none;transition:border-color .12s}\n.nai-s-in.nai-s-mono{font-family:var(--mono);font-size:12px}\ntextarea.nai-s-in{height:auto;padding:7px 9px;resize:vertical;line-height:1.5}\nselect.nai-s-in{padding-right:4px}\n.nai-s-in:hover{border-color:var(--line-strong)}\n.nai-s-in:focus{border-color:var(--ink3);box-shadow:0 0 0 3px color-mix(in srgb,var(--ink3) 16%,transparent)}\ninput[type=range].nai-s-range{width:100%;accent-color:var(--primary)}\n.nai-s-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:background .12s,border-color .12s,opacity .12s}\n.nai-s-btn:hover:not(:disabled){background:var(--hover);border-color:var(--line-strong)}\n.nai-s-btn:active:not(:disabled){background:var(--press)}\n.nai-s-btn:disabled{opacity:.45;cursor:default}\n.nai-s-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-btn[data-kind=\"primary\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--primary) 28%,transparent)}\n.nai-s-btn[data-kind=\"primary\"]:hover:not(:disabled){background:var(--primary);opacity:.86}\n.nai-s-btn[data-kind=\"ghost\"]{border-color:transparent;background:none;color:var(--ink2)}\n.nai-s-btn[data-kind=\"ghost\"]:hover:not(:disabled){color:var(--ink)}\n.nai-s-btn[data-kind=\"danger\"]:hover:not(:disabled){color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}\n.nai-s-btn[data-size=\"s\"]{height:24px;padding:0 8px;font-size:12px}\n.nai-s-btn[aria-pressed=\"true\"]{background:var(--press);border-color:var(--line-strong)}\n.nai-s-seg{display:flex;padding:2px;border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-seg>button{flex:1;height:26px;border:0;border-radius:calc(var(--r-sm) - 2px);background:none;color:var(--ink3);font:inherit;font-size:12px;cursor:pointer}\n.nai-s-seg>button:hover{color:var(--ink)}\n.nai-s-seg>button[aria-pressed=\"true\"]{background:var(--paper);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 1px var(--line-soft)}\n.nai-s-seg>button:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-composer{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden;transition:border-color .12s}\n.nai-s-composer:focus-within{border-color:var(--ink3);box-shadow:0 0 0 3px var(--hover)}\n.nai-s-composer textarea{display:block;width:100%;min-height:96px;padding:10px 12px;border:0;outline:none;resize:vertical;background:none;color:var(--ink);font-family:var(--mono);font-size:12.5px;line-height:1.6}\n.nai-s-composer-bar{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-composer-bar .nai-s-in{width:auto;height:28px}\n.nai-s-receipt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3)}\n/* 读图参数：单独一栏展示，不占用「当前提示词」的输入框 */\n.nai-s-reader{border:1px solid var(--line);border-radius:var(--r-md);background:var(--wash);padding:10px 12px;display:flex;flex-direction:column;gap:8px}\n.nai-s-reader-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-reader-head>strong{font-size:12px;font-weight:600;color:var(--ink2)}\n.nai-s-reader-file{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3);max-width:60%}\n.nai-s-reader-meta{display:flex;flex-wrap:wrap;gap:4px 6px}\n.nai-s-reader-field{display:flex;flex-direction:column;gap:3px}\n.nai-s-reader-field>span{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--ink3)}\n.nai-s-reader-val{max-height:96px;overflow:auto;margin:0;padding:7px 9px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font-family:var(--mono);font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word}\n.nai-s-reader-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nai-s-pills{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-pill{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:0;border-radius:11px;background:var(--wash);color:var(--ink2);font:inherit;font-size:11.5px}\n.nai-s-pill[data-tone=\"ok\"]{color:var(--ok);background:color-mix(in srgb,var(--ok) 10%,transparent)}\n.nai-s-pill[data-tone=\"warn\"]{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}\n.nai-s-pill[data-tone=\"bad\"]{color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent)}\nbutton.nai-s-pill{cursor:pointer}\nbutton.nai-s-pill:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-card{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent);transition:border-color .15s,box-shadow .15s}\n.nai-s-card:hover{border-color:var(--line-strong);box-shadow:0 2px 6px color-mix(in srgb,var(--ink) 7%,transparent)}\n.nai-s-card>summary{display:flex;align-items:baseline;gap:10px;padding:10px 12px;list-style:none;cursor:pointer;border-radius:var(--r-md)}\n.nai-s-card>summary::-webkit-details-marker{display:none}\n.nai-s-card>summary::before{content:\"\";flex:none;align-self:center;width:6px;height:6px;margin-right:-2px;border-right:1.5px solid var(--ink3);border-bottom:1.5px solid var(--ink3);transform:rotate(-45deg);transition:transform .15s}\n.nai-s-card[open]>summary::before{transform:rotate(45deg)}\n.nai-s-card>summary:hover{background:var(--hover)}\n.nai-s-card>summary:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-card-title{flex:none;font-size:13px;font-weight:600;letter-spacing:.01em}\n.nai-s-card-sum{flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3)}\n.nai-s-card-body{display:flex;flex-direction:column;gap:10px;padding:2px 12px 12px}\n.nai-s-switch{display:flex;align-items:flex-start;gap:10px}\n.nai-s-switch>div{flex:1;min-width:0}\n.nai-s-switch-name{font-size:13px}\n.nai-s-switch-btn{position:relative;flex:none;width:34px;height:20px;margin-top:1px;border:0;border-radius:10px;background:var(--line-strong);cursor:pointer;transition:background .15s}\n.nai-s-switch-btn::after{content:\"\";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}\n.nai-s-switch-btn[aria-checked=\"true\"]{background:var(--primary)}\n.nai-s-switch-btn[aria-checked=\"true\"]::after{transform:translateX(14px)}\n.nai-s-switch-btn:disabled{opacity:.5}\n.nai-s-switch-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-sect{display:flex;align-items:center;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line-soft);font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--ink3)}\n.nai-s-shot{position:relative;display:block;overflow:hidden;border-radius:var(--r-sm);border:1px solid var(--line-soft);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-shot img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-shot[data-hero=\"1\"]{height:min(46vh,520px)}\n.nai-s-shot[data-hero=\"1\"] img{object-fit:contain}\n.nai-s-shot-act{position:absolute;right:6px;bottom:6px;opacity:0;transition:opacity .12s}\n.nai-s-shot:hover .nai-s-shot-act,.nai-s-shot:focus-within .nai-s-shot-act{opacity:1}\n.nai-s-shot-act .nai-s-btn{height:24px;padding:0 9px;font-size:12px;background:color-mix(in srgb,var(--paper) 88%,transparent);backdrop-filter:blur(6px)}\n.nai-s-shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(82px,1fr));gap:6px}\n.nai-s-shots .nai-s-shot{aspect-ratio:2/3}\n.nai-s-empty{padding:30px 18px;border:1px dashed var(--line);border-radius:var(--r-md);background:color-mix(in srgb,var(--wash) 55%,transparent);color:var(--ink3);font-size:12px;line-height:1.6;text-align:center}\n.nai-s-pick{display:flex;gap:10px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:var(--r-md)}\n.nai-s-pick-thumb{flex:none;width:52px;height:72px;overflow:hidden;border-radius:6px;background:var(--wash)}\n.nai-s-pick-thumb img{width:100%;height:100%;object-fit:cover;display:block}\n.nai-s-pick-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}\n.nai-s-pick-name{font-size:12px;color:var(--ink2);word-break:break-all}\n.nai-s-canvas{position:relative;overflow:hidden;align-self:center;width:min(100%,calc(52vh * var(--ar,0.684)));border:1px solid var(--line);border-radius:var(--r-md);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-canvas canvas{display:block;width:100%;height:auto}\n.nai-s-canvas canvas+canvas{position:absolute;inset:0;height:100%;opacity:.45;cursor:crosshair;touch-action:none}\n.nai-s-artists{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;max-height:min(56vh,560px);overflow-y:auto;padding:1px}\n.nai-s-artist{display:flex;gap:8px;align-items:center;padding:5px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:none;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}\n.nai-s-artist:hover{background:var(--hover)}\n.nai-s-artist[aria-pressed=\"true\"]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}\n.nai-s-artist:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-artist img,.nai-s-artist-ph{flex:none;width:34px;height:48px;border-radius:4px;object-fit:cover;background:var(--wash)}\n.nai-s-artist-name{flex:1;min-width:0;line-height:1.35;word-break:break-word}\n.nai-s-current{display:flex;gap:10px;align-items:center;padding:8px;border-radius:var(--r-md);background:var(--wash)}\n.nai-s-current img{flex:none;width:44px;height:62px;border-radius:6px;object-fit:cover}\n.nai-s-chips{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-chip{display:inline-flex;align-items:baseline;gap:5px;height:26px;padding:0 10px;border:1px solid var(--line);border-radius:13px;background:none;color:var(--ink2);font:inherit;font-size:12px;cursor:pointer}\n.nai-s-chip:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-chip[aria-pressed=\"true\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}\n.nai-s-chip[data-missing=\"1\"]{border-style:dashed;color:var(--ink4)}\n.nai-s-chip:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-chip-n{font-family:var(--mono);font-size:10.5px;opacity:.75}\n.nai-s-hit{padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-md)}\n.nai-s-hit-head{display:flex;align-items:baseline;gap:8px}\n.nai-s-hit-title{flex:1;min-width:0;font-weight:600;word-break:break-word}\n.nai-s-hit-lib{flex:none;font-size:11px;color:var(--ink3)}\n.nai-s-hit-keys{margin-top:2px;font-size:11.5px;color:var(--ink3);word-break:break-word}\n.nai-s-hit pre{margin:8px 0 0;padding:8px 10px;max-height:9.5em;overflow:hidden;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}\n.nai-s-hit pre[data-open=\"1\"]{max-height:none}\n.nai-s-hit-acts{display:flex;gap:6px;margin-top:8px}\n.nai-s-keyrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:8px 0;border-top:1px solid var(--line-soft)}\n.nai-s-keyrow:first-child{border-top:0;padding-top:0}\n.nai-s-keyrow .nai-s-dot{grid-row:span 2}\n.nai-s-keyrow-acts{grid-row:span 2;display:flex;gap:4px}\n.nai-s-checks{display:flex;flex-direction:column;gap:3px;max-height:300px;overflow-y:auto;font-size:12px}\n.nai-s-check{display:flex;gap:7px;align-items:baseline}\n.nai-s-check>.nai-s-dot{align-self:center}\n.nai-s-check-name{flex:1;min-width:0}\n.nai-s-check-detail{display:block;color:var(--ink3);font-size:11px;word-break:break-all}\n.nai-s-savebar{flex:none;display:flex;align-items:center;gap:8px;padding:9px 14px;border-top:1px solid var(--line);background:var(--wash)}\n.nai-s-savebar>span{flex:1;font-size:12px;color:var(--ink2)}\n@container (max-width:300px){.nai-s-grid{grid-template-columns:minmax(0,1fr)}.nai-s-artists{grid-template-columns:minmax(0,1fr)}}\n.nai-s-write{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden;transition:border-color .12s}\n.nai-s-write:focus-within{border-color:var(--ink3);box-shadow:0 0 0 3px var(--hover)}\n.nai-s-write[data-drop=\"1\"]{border-color:var(--ink);border-style:dashed}\n/* 氛围转移 strip: one quiet line while empty, a card once a reference is in. */\n.nai-s-vibe{display:flex;flex-direction:column;gap:6px;margin:0 0 8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);transition:border-color .12s}\n.nai-s-vibe[data-drop=\"1\"]{border-color:var(--ink);border-style:dashed}\n.nai-s-vibe[data-on=\"1\"]{background:var(--wash)}\n.nai-s-vibe-head{display:flex;align-items:center;gap:8px}\n.nai-s-vibe-title{font-size:12px;font-weight:600;color:var(--ink2);letter-spacing:.02em}\n.nai-s-vibe-list{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-vibe-list>.nai-s-tok>img{width:22px;height:22px}\n.nai-s-vibe-knobs{display:flex;flex-wrap:wrap;gap:10px 16px}\n.nai-s-vibe-knob{display:flex;flex:1 1 140px;flex-direction:column;gap:3px;min-width:0;font-size:11.5px;color:var(--ink3)}\n.nai-s-vibe-knob>input[type=range]{width:100%;height:16px;margin:0;accent-color:var(--ink2)}\n.nai-s-write-head{display:flex;align-items:center;gap:8px;padding:8px 12px 0;font-size:12px;color:var(--ink3)}\n.nai-s-write textarea{display:block;width:100%;min-height:64px;padding:6px 12px 8px;border:0;outline:none;resize:vertical;background:none;color:var(--ink);font:inherit;font-size:13px;line-height:1.55}\n.nai-s-attach{display:flex;flex-wrap:wrap;gap:6px;padding:0 12px 8px}\n.nai-s-tok{display:inline-flex;align-items:center;gap:6px;max-width:100%;height:26px;padding:0 4px 0 6px;border:1px solid var(--line);border-radius:13px;background:var(--wash);color:var(--ink2);font-size:12px}\n.nai-s-tok>img{width:18px;height:18px;border-radius:4px;object-fit:cover}\n.nai-s-tok>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-tok>button{flex:none;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:none;color:var(--ink3);font:inherit;line-height:1;cursor:pointer}\n.nai-s-tok>button:hover{background:var(--press);color:var(--ink)}\n.nai-s-tok[data-kind=\"char\"]{border-color:color-mix(in srgb,var(--ink) 25%,transparent)}\n.nai-s-write-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 6px 6px 8px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-check-inline{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink2);cursor:pointer}\n.nai-s-check-inline input{accent-color:var(--primary);margin:0}\n.nai-s-cap{display:flex;flex-direction:column;gap:8px}\n.nai-s-cap-head{display:flex;align-items:center;gap:8px}\n.nai-s-cap-head>strong{font-size:12px;font-weight:600;color:var(--ink2)}\n.nai-s-cap-tools>select{flex:0 1 auto;width:auto;min-width:0;max-width:60%;height:24px;padding:0 6px;font-size:12px}\n.nai-s-cap-head>select{width:auto;max-width:52%;height:24px;font-size:12px}\n.nai-s-cap-pair{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:6px}\n.nai-s-cap-pair textarea{min-height:58px}\n.nai-s-cap-pair textarea.nai-s-neg{background:color-mix(in srgb,var(--bad) 3%,var(--paper))}\n.nai-s-charrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px}\n.nai-s-adder{width:auto;max-width:14em;height:26px;padding:0 8px;border-radius:999px;font-size:12px;color:var(--ink2);flex:0 1 auto}\n.nai-s-adder:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-chartag{display:inline-flex;align-items:center;overflow:hidden;border:1px solid var(--line);border-radius:999px;background:var(--paper);animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-chartag[data-open=\"1\"]{border-color:var(--ink);background:color-mix(in srgb,var(--ink) 7%,var(--paper))}\n.nai-s-chartag-main{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 2px 0 10px;border:0;background:none;color:inherit;font:inherit;font-size:12px;cursor:pointer;border-radius:999px 0 0 999px}\n.nai-s-chartag-main:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-chartag-name{max-width:9.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}\n.nai-s-chartag-pos{padding:0 5px;border-radius:6px;background:var(--wash);color:var(--ink3);font-family:var(--mono);font-size:10.5px;line-height:16px}\n.nai-s-chartag[data-open=\"1\"] .nai-s-chartag-pos{background:var(--paper);color:var(--ink2)}\n.nai-s-chartag-x{display:flex;align-items:center;justify-content:center;width:22px;height:26px;border:0;background:none;color:var(--ink3);font:inherit;font-size:13px;line-height:1;cursor:pointer;border-radius:0 999px 999px 0}\n.nai-s-chartag-x:hover{background:var(--press);color:var(--ink)}\n.nai-s-chartag-x:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-row-card{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 10px;padding:8px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-row-card>.nai-s-cap-pair{grid-column:2}\n.nai-s-row-top{grid-column:2;display:flex;align-items:center;gap:6px;min-width:0}\n.nai-s-row-top>input{flex:1;min-width:0;height:24px;font-size:12px}\n.nai-s-row-num{font-family:var(--mono);font-size:11px;color:var(--ink3)}\n.nai-s-grid5{grid-row:1/span 2;display:grid;grid-template-columns:repeat(5,12px);grid-auto-rows:12px;gap:2px;align-self:start;padding:3px;border-radius:6px;background:var(--wash);outline:none}\n.nai-s-grid5:focus-visible{box-shadow:var(--focus)}\n.nai-s-grid5>span{border-radius:2px;background:color-mix(in srgb,var(--ink) 9%,transparent);cursor:pointer}\n.nai-s-grid5>span:hover{background:color-mix(in srgb,var(--ink) 25%,transparent)}\n.nai-s-grid5>span[data-on=\"1\"]{background:var(--ink)}\n.nai-s-grid5[data-auto=\"1\"]>span[data-mid=\"1\"]{box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--ink) 30%,transparent)}\n.nai-s-grid5-cap{grid-row:3;justify-self:center;font-family:var(--mono);font-size:10px;color:var(--ink3)}\n.nai-s-market{display:flex;flex-direction:column;gap:8px}\n.nai-s-market-tabs{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-market-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:4px;max-height:260px;overflow-y:auto;padding:1px}\n.nai-s-tag{display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:5px 7px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--paper);color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0}\n.nai-s-tag:hover{background:var(--hover)}\n.nai-s-tag[aria-pressed=\"true\"]{border-color:var(--ink);background:color-mix(in srgb,var(--ink) 6%,var(--paper))}\n.nai-s-tag:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-tag>b{font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-tag>i{font-style:normal;font-family:var(--mono);font-size:10.5px;color:var(--ink3);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-seed{display:inline-flex;align-items:center;gap:2px}\n.nai-s-seed>input{width:96px;height:28px}\n.nai-s-chars{display:flex;flex-direction:column;gap:6px}\n.nai-s-cgroup{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}\n.nai-s-cgroup-head{display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--wash)}\n.nai-s-cgroup-head>strong{flex:1;min-width:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cgroup[data-off=\"1\"] .nai-s-char{opacity:.55}\n.nai-s-char{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-top:1px solid var(--line-soft)}\n.nai-s-char-head{display:flex;align-items:baseline;gap:8px}\n.nai-s-char-head>strong{flex:1;min-width:0;font-size:13px;word-break:break-word}\n.nai-s-char-keys{font-size:11.5px;color:var(--ink3);word-break:break-word}\n.nai-s-char-dna{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-family:var(--mono);font-size:11.5px;color:var(--ink2);word-break:break-word}\n.nai-s-char-acts{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-char[data-picked=\"1\"]{background:color-mix(in srgb,var(--ink) 4%,transparent)}\n.nai-s-editor{display:flex;flex-direction:column;gap:9px;padding:12px;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--paper);box-shadow:0 6px 22px rgba(0,0,0,.06)}\n.nai-s-editor-title{display:flex;align-items:center;gap:8px;font-weight:600}\n.nai-s-varrow{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,2fr) auto;gap:6px;align-items:start}\n.nai-s-drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:120px;padding:14px;border:1.5px dashed var(--line-strong);border-radius:var(--r-md);background:var(--wash);color:var(--ink3);font-size:12.5px;text-align:center;cursor:pointer}\n.nai-s-drop:hover,.nai-s-drop[data-drop=\"1\"]{border-color:var(--ink);color:var(--ink)}\n.nai-s-drop:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-drop>img{max-width:100%;max-height:220px;border-radius:8px;object-fit:contain}\n.nai-s-artedit{display:flex;flex-direction:column;gap:8px;padding:10px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-badge{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:9px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn);font-size:10.5px;font-weight:600}\n.nai-s-viewer{position:fixed;inset:0;width:100%;height:100dvh;z-index:2147483200;display:grid;place-items:center;padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));background:rgba(8,9,11,.52);backdrop-filter:blur(7px);color:#f3f4f6;--ink:#f3f4f6;--ink2:#d1d5db;--ink3:#9ca3af;--paper:rgba(32,33,36,.92);--wash:rgba(255,255,255,.06);--line:rgba(255,255,255,.16);--line-strong:rgba(255,255,255,.28);--hover:rgba(255,255,255,.08);--press:rgba(255,255,255,.14);opacity:0;transition:opacity .16s ease}\n.nai-s-viewer.is-open{opacity:1}\n.nai-s-viewer.is-closing{opacity:0;transition-duration:.12s}\n.nai-s-viewer-panel{display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;width:min(94vw,980px);height:min(88dvh,760px);max-height:100%;overflow:hidden;border-radius:16px;background:#111318;box-shadow:0 28px 80px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.08);transform:scale(.97) translateY(6px);transition:transform .2s cubic-bezier(.16,1,.3,1)}\n.nai-s-viewer.is-open .nai-s-viewer-panel{transform:none}\n.nai-s-viewer.is-closing .nai-s-viewer-panel{transform:scale(.98);transition-duration:.12s}\n.nai-s-viewer-head{display:flex;align-items:center;gap:12px;padding:10px 10px 10px 14px;border-bottom:1px solid rgba(255,255,255,.1)}\n.nai-s-viewer-headtext{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}\n.nai-s-viewer-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:600}\n.nai-s-viewer-detail{color:#9ca3af;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-viewer-close{flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px 0 10px;border:1px solid rgba(255,255,255,.24);border-radius:999px;background:rgba(255,255,255,.1);color:#fff;font:inherit;font-size:12.5px;cursor:pointer;transition:background .14s,border-color .14s,transform .1s}\n.nai-s-viewer-close:hover{background:rgba(255,255,255,.2);border-color:rgba(255,255,255,.4)}\n.nai-s-viewer-close:active{transform:scale(.96)}\n.nai-s-viewer-close:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-close-x{font-size:13px;line-height:1}\n.nai-s-viewer-stage{position:relative;display:flex;align-items:center;justify-content:center;min-height:0;padding:14px 52px;overflow:hidden;cursor:zoom-in;background:#0c0e12;touch-action:none}\n.nai-s-viewer-stage[data-zoomed=\"1\"]{cursor:grab}\n.nai-s-viewer-stage[data-dragging=\"1\"]{cursor:grabbing}\n.nai-s-viewer-frame{width:100%;height:100%;display:flex;align-items:center;justify-content:center;transform-origin:center;transition:transform .14s cubic-bezier(.16,1,.3,1);will-change:transform}\n.nai-s-viewer-frame[data-dragging=\"1\"]{transition:none!important}\n.nai-s-viewer-frame>img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;box-shadow:0 12px 40px rgba(0,0,0,.5);background:repeating-conic-gradient(#2a2b2f 0% 25%,#212226 0% 50%) 50%/16px 16px;-webkit-user-select:none;user-select:none;animation:nai-fade .24s ease both}\n.nai-s-viewer-nav{position:absolute;top:50%;transform:translateY(-50%);width:38px;height:56px;border:0;border-radius:9px;background:rgba(255,255,255,.08);color:#fff;font-size:26px;line-height:1;cursor:pointer;opacity:0;transition:opacity .16s,background .16s}\n.nai-s-viewer-stage:hover .nai-s-viewer-nav,.nai-s-viewer-nav:focus-visible{opacity:1}\n.nai-s-viewer-nav[data-dir=\"prev\"]{left:8px}\n.nai-s-viewer-nav[data-dir=\"next\"]{right:8px}\n.nai-s-viewer-nav:hover:not(:disabled){background:rgba(255,255,255,.18)}\n.nai-s-viewer-nav:disabled{opacity:0;cursor:default}\n.nai-s-viewer-nav:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-strip{display:flex;gap:6px;overflow-x:auto;padding:8px 12px;background:rgba(255,255,255,.03);border-top:1px solid rgba(255,255,255,.08);scrollbar-width:thin;scroll-behavior:smooth}\n.nai-s-viewer-cell{flex:none;width:42px;height:56px;padding:0;overflow:hidden;border:0;border-radius:6px;background:rgba(255,255,255,.06);cursor:pointer;opacity:.5;transition:opacity .15s,box-shadow .15s,transform .15s}\n.nai-s-viewer-cell>img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-viewer-cell:hover{opacity:.85}\n.nai-s-viewer-cell[aria-selected=\"true\"]{opacity:1;box-shadow:0 0 0 2px #fff;transform:translateY(-2px)}\n.nai-s-viewer-cell:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 12px;max-height:38dvh;overflow-y:auto;background:rgba(255,255,255,.04);border-top:1px solid rgba(255,255,255,.08)}\n.nai-s-viewer-acts{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-viewer-acts [hidden]{display:none!important}\n.nai-s-viewer .nai-s-btn{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);color:#f3f4f6;text-decoration:none}\n.nai-s-viewer .nai-s-btn:hover:not(:disabled){background:rgba(255,255,255,.16)}\n.nai-s-viewer .nai-s-btn[data-kind=\"danger\"]{color:#ffb4ae;border-color:rgba(255,120,110,.4)}\n@media (max-width:720px){.nai-s-viewer{padding:max(6px,env(safe-area-inset-top)) 6px max(6px,env(safe-area-inset-bottom))}.nai-s-viewer-panel{width:100%;height:min(96dvh,100%);border-radius:12px}.nai-s-viewer-acts{flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}.nai-s-viewer-stage{padding:8px 34px}.nai-s-viewer-nav{width:30px;height:44px;font-size:20px}.nai-s-viewer-head{padding:8px}.nai-s-viewer-close{padding:0 10px}}\n.nai-s-body{container-type:inline-size}\n.nai-s-flash-link{flex:none;border:0;background:none;color:inherit;font:inherit;font-size:12px;font-weight:600;text-decoration:underline;text-underline-offset:2px;cursor:pointer;opacity:1!important;padding:0 2px}\n.nai-s-failcard{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--bad) 35%,var(--line));border-radius:var(--r-md);background:color-mix(in srgb,var(--bad) 5%,var(--paper));animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-failcard-head{display:flex;align-items:center;gap:6px;color:var(--bad);font-size:12.5px}\n.nai-s-failcard-msg{margin:0;font-size:12.5px;line-height:1.55;color:var(--ink);white-space:pre-wrap;word-break:break-word}\n.nai-s-failcard-issues{margin:0;padding-left:18px;font-size:12px;color:var(--ink2)}\n.nai-s-failcard-raw>summary{cursor:pointer;font-size:12px;color:var(--ink2)}\n.nai-s-logjson{max-height:280px;margin:6px 0;padding:8px 10px;overflow:auto;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word}\n.nai-s-loglist{display:flex;flex-direction:column;max-height:min(52vh,460px);overflow-y:auto;border:1px solid var(--line-soft);border-radius:var(--r-sm)}\n.nai-s-logrow{border-bottom:1px solid var(--line-soft)}\n.nai-s-logrow:last-child{border-bottom:0}\n.nai-s-logrow-head{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px;align-items:baseline;width:100%;padding:6px 9px;border:0;background:none;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}\n.nai-s-logrow-head:hover{background:var(--hover)}\n.nai-s-logrow-head:focus-visible{outline:none;box-shadow:inset var(--focus)}\n.nai-s-logrow-time{color:var(--ink3);font-size:10.5px}\n.nai-s-logrow-event{padding:0 6px;border-radius:6px;background:var(--wash);color:var(--ink2);font-size:11px;white-space:nowrap}\n.nai-s-logrow-sum{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}\n.nai-s-logrow[data-level=\"warn\"] .nai-s-logrow-event{background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}\n.nai-s-logrow[data-level=\"error\"] .nai-s-logrow-event{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}\n.nai-s-logrow[data-open=\"1\"]{background:var(--wash)}\n.nai-s-logrow[data-open=\"1\"] .nai-s-logrow-sum{white-space:normal}\n.nai-s-logrow-body{padding:0 9px 8px}\n.nai-s-flash[data-tone=\"busy\"]{background:var(--wash);color:var(--ink2)}\n.nai-s-flash[data-tone=\"busy\"]>button{opacity:1;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink)}\n.nai-s-write-bar>select.nai-s-write-char{width:auto;max-width:42%;height:24px;padding:0 6px;font-size:12px}\n.nai-s-balance{display:flex;flex-direction:column;gap:5px;padding-top:4px;border-top:1px solid var(--line-soft)}\n.nai-s-balance-row{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px;align-items:center;font-size:12px}\n.nai-s-balance-row>.nai-s-mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink2)}\n.nai-s-balance-key{color:var(--ink2)}\n.nai-s-gal-tile{padding:0;font:inherit;color:inherit;cursor:pointer}\n.nai-s-gal-tile[aria-pressed=\"true\"]{box-shadow:0 0 0 2px var(--ink)}\n.nai-s-gal-tile:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-gal-check{position:absolute;top:5px;left:5px;display:flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;border:1px solid var(--line-strong);background:color-mix(in srgb,var(--paper) 85%,transparent);font-size:11px}\n.nai-s-gal-check[data-on=\"1\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}\n.nai-s-char-thumb{flex:none;display:block;width:40px;height:54px;padding:0;overflow:hidden;border:0;border-radius:6px;background:var(--wash);cursor:zoom-in;align-self:center;transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s}\n.nai-s-char-thumb img{width:100%;height:100%;object-fit:cover;display:block}\n.nai-s-char-thumb:hover{transform:translateY(-1px) scale(1.03);box-shadow:0 6px 16px rgba(0,0,0,.16)}\n.nai-s-char-thumb:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-cover{display:flex;flex-direction:column;gap:0;overflow:hidden;border-radius:var(--r-md);background:var(--paper);box-shadow:0 0 0 1px var(--line)}\n.nai-s-cover-art{position:relative;display:block;width:100%;aspect-ratio:16/10;max-height:min(38vh,300px);padding:0;border:0;background:var(--wash);cursor:zoom-in;overflow:hidden}\n.nai-s-cover-art>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 28%;animation:nai-fade .3s ease both}\n.nai-s-cover-art>.nai-s-swatch{position:absolute;inset:0;font-size:13px}\n.nai-s-cover-scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(6,7,9,.88),rgba(6,7,9,.42) 46%,rgba(6,7,9,0));pointer-events:none}\n.nai-s-cover-text{position:absolute;left:10px;right:10px;bottom:8px;display:flex;flex-direction:column;gap:1px;color:#fff;text-align:left;pointer-events:none}\n.nai-s-cover-title{font-size:13px;font-weight:600;line-height:1.3;text-shadow:0 1px 3px rgba(0,0,0,.55);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}\n.nai-s-cover-sub{font-size:11px;color:rgba(255,255,255,.78);font-family:var(--mono);letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cover-zoom{position:absolute;top:8px;right:8px;display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:rgba(10,12,16,.5);backdrop-filter:blur(6px);color:#fff;font-size:12px;opacity:0;transition:opacity .15s}\n.nai-s-cover-art:hover .nai-s-cover-zoom,.nai-s-cover-art:focus-visible .nai-s-cover-zoom{opacity:1}\n.nai-s-cover-art:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #fff}\n.nai-s-cover-body{display:flex;flex-direction:column;gap:6px;padding:8px}\n.nai-s-nav>.nai-s-tab{padding-left:2px;padding-right:2px}\n.nai-s-style{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden}\n.nai-s-style[data-open=\"1\"]{border-color:var(--line-strong);box-shadow:0 6px 22px rgba(0,0,0,.08)}\n.nai-s-stylebar{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 8px}\n.nai-s-stylebar[data-empty=\"1\"]{background:var(--wash)}\n.nai-s-stylebar-art{flex:none;width:44px;height:58px;padding:0;overflow:hidden;border:0;border-radius:8px;background:var(--wash);cursor:pointer}\n.nai-s-stylebar-art img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-stylebar-art:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-stylebar-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}\n.nai-s-stylebar-label{font-size:11px;color:var(--ink3)}\n.nai-s-stylebar-name{font-weight:600;font-size:13.5px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-stylebar[data-empty=\"1\"] .nai-s-stylebar-name{font-weight:500;color:var(--ink2)}\n.nai-s-stylebar-tags{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3);font-size:11px}\n.nai-s-stylebar-acts{flex:none;display:flex;gap:4px;align-items:center}\n.nai-s-stylepick{display:flex;flex-direction:column;gap:8px;padding:10px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-styles{display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:9px;max-height:min(56vh,560px);overflow-y:auto;padding:2px}\n.nai-s-stylecard{position:relative;aspect-ratio:3/4;overflow:hidden;border-radius:var(--r-md);background:var(--wash);box-shadow:0 0 0 1px var(--line-soft);animation:nai-card-in .26s cubic-bezier(.16,1,.3,1) both}\n.nai-s-stylecard-pick{position:absolute;inset:0;display:block;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}\n.nai-s-stylecard-art{position:absolute;inset:0;overflow:hidden}\n.nai-s-stylecard-art img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .38s cubic-bezier(.16,1,.3,1);animation:nai-fade .3s ease both}\n.nai-s-stylecard-art>.nai-s-swatch{position:absolute;inset:0;font-size:22px}\n.nai-s-stylecard:hover .nai-s-stylecard-art img{transform:scale(1.07)}\n.nai-s-stylecard-scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(6,7,9,.9),rgba(6,7,9,.4) 44%,rgba(6,7,9,0));pointer-events:none}\n.nai-s-stylecard-text{position:absolute;left:9px;right:9px;bottom:8px;display:flex;flex-direction:column;gap:1px;color:#fff;pointer-events:none}\n.nai-s-stylecard-name{font-size:12px;font-weight:600;line-height:1.3;word-break:break-all;text-shadow:0 1px 3px rgba(0,0,0,.55);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.nai-s-stylecard-meta{font-family:var(--mono);font-size:10.5px;color:rgba(255,255,255,.72);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-stylecard[data-selected=\"1\"]{box-shadow:0 0 0 2px var(--ink)}\n.nai-s-stylecard[data-selected=\"1\"] .nai-s-stylecard-name{color:#fff}\n.nai-s-stylecard-pick:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #fff}\n.nai-s-stylecard-eye{position:absolute;top:7px;right:7px;display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:50%;background:rgba(10,12,16,.52);backdrop-filter:blur(6px);color:#fff;font-size:12px;line-height:1;cursor:zoom-in;opacity:0;transform:scale(.88);transition:opacity .15s,transform .15s,background .15s}\n.nai-s-stylecard:hover .nai-s-stylecard-eye,.nai-s-stylecard-eye:focus-visible{opacity:1;transform:none}\n.nai-s-stylecard-eye:hover{background:rgba(10,12,16,.78)}\n.nai-s-stylecard-eye:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n@media (hover:none){.nai-s-stylecard-eye{opacity:1;transform:none}.nai-s-stylecard-eye{position:absolute}}\n.nai-s-swatch{display:flex;align-items:center;justify-content:center;width:100%;height:100%;padding:0 4px;text-align:center;line-height:1.25;word-break:break-all;background:hsl(var(--hue,220) 45% 88%);color:hsl(var(--hue,220) 35% 32%);font-size:14px;font-weight:600;letter-spacing:.02em}\nbody[data-ds-dark-theme] .nai-s-swatch{background:hsl(var(--hue,220) 22% 26%);color:hsl(var(--hue,220) 45% 82%)}\n.nai-s-swatch[data-blank=\"1\"]{background:var(--paper);color:var(--ink4);font-weight:400}\n.nai-s-current .nai-s-swatch{flex:none;width:44px;height:62px;border-radius:6px}\n.nai-s-artist .nai-s-swatch{flex:none;width:34px;height:48px;border-radius:4px;font-size:12px}\n.nai-s-btn{will-change:auto}\n.nai-s-btn:active:not(:disabled){transform:scale(.972)}\n.nai-s-btn{transition:background .12s,border-color .12s,opacity .12s,transform .1s ease}\n.nai-s-tab[aria-selected=\"true\"]::after{animation:nai-tab-in .22s cubic-bezier(.16,1,.3,1) both}\n.nai-s-pane:not([hidden]){animation:nai-fade .18s ease both}\n.nai-s-flash{animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-flash[data-tone=\"busy\"]{position:relative;padding-left:22px}\n.nai-s-flash[data-tone=\"busy\"]::before{content:\"\";position:absolute;left:9px;top:50%;width:7px;height:7px;margin-top:-3.5px;border-radius:50%;background:var(--ink);animation:nai-pulse 1.3s ease-in-out infinite}\n.nai-s-stylepick,.nai-s-editor{animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-char{animation:nai-card-in .26s cubic-bezier(.16,1,.3,1) both}\n.nai-s-cgroup{animation:nai-fade .22s ease both}\n.nai-s-shot,.nai-s-gal-tile{transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s}\n.nai-s-shot:hover{transform:translateY(-1px);box-shadow:0 6px 18px rgba(0,0,0,.14)}\n.nai-s-shot img,.nai-s-charref-art img,.nai-s-char-thumb img{animation:nai-fade .3s ease both}\n.nai-s-balance-row{animation:nai-fade .24s ease both}\n@keyframes nai-fade{from{opacity:0}to{opacity:1}}\n@keyframes nai-rise-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}\n@keyframes nai-card-in{from{opacity:0;transform:translateY(6px) scale(.985)}to{opacity:1;transform:none}}\n@keyframes nai-tab-in{from{opacity:0;transform:scaleX(.25)}to{opacity:1;transform:none}}\n@keyframes nai-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.82)}}\n@keyframes nai-step-next{from{opacity:0;transform:translateX(26px)}to{opacity:1;transform:none}}\n@keyframes nai-step-prev{from{opacity:0;transform:translateX(-26px)}to{opacity:1;transform:none}}\n@media (prefers-reduced-motion:reduce){\n.nai-s *,.nai-s *::before,.nai-s *::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}\n.nai-s-viewer-nav{opacity:1!important}\n.nai-s-flash[data-tone=\"busy\"]::before{animation:nai-pulse 1.8s ease-in-out infinite!important;animation-duration:1.8s!important;animation-iteration-count:infinite!important}\n}\n\n/* ============================================================================\n   Desktop Studio Upgrades (Option B + Option C + About & Auto-Update)\n   Strictly aligned with DESIGN.md: 8px rhythm, 1px borders, monochrome chrome,\n   status-only semantic colors, dark-first + light-isomorphic tokens.\n   ============================================================================ */\n\n/* Shell layout: narrow sidebar keeps top tabs; wide plugin page (>=1100px) uses left icon rail */\n.nai-s-shell{display:flex;flex-direction:column;flex:1;min-height:0}\n.nai-s-rail{display:none}\n.nai-s-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}\n.nai-s-status-bar{display:flex;align-items:center;gap:6px;padding:6px 10px 2px 14px}\n.nai-s-status-bar .nai-s-status{padding:4px 0;flex:1;min-width:0}\n.nai-s-cmd-trigger{flex:none;display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font:inherit;font-size:11.5px;cursor:pointer;transition:border-color .12s,color .12s}\n.nai-s-cmd-trigger:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-kbd{display:inline-flex;align-items:center;height:18px;padding:0 5px;border:1px solid var(--line);border-radius:4px;background:var(--paper);color:var(--ink3);font-family:var(--mono);font-size:10px;line-height:1}\n.nai-s-tab-inner{display:inline-flex;align-items:center;justify-content:center;gap:5px;position:relative}\n.nai-s-tab-dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}\n.nai-s-tab-dot[data-ready=\"1\"]{background:var(--ok)}\n\n@media (min-width:1100px){\n  .nai-s-page{max-width:min(1480px,96vw)}\n  .nai-s-page .nai-s-shell{flex-direction:row}\n  .nai-s-page .nai-s-nav{display:none}\n  .nai-s-page .nai-s-rail{display:flex;flex-direction:column;flex:none;width:168px;padding:12px 8px;gap:4px;border-right:1px solid var(--line-soft);background:var(--wash)}\n  .nai-s-rail-btn{display:flex;align-items:center;gap:9px;width:100%;height:34px;padding:0 10px;border:1px solid transparent;border-radius:var(--r-sm);background:none;color:var(--ink2);font:inherit;font-size:13px;text-align:left;cursor:pointer;transition:background .12s,color .12s,border-color .12s}\n  .nai-s-rail-btn:hover{background:var(--hover);color:var(--ink)}\n  .nai-s-rail-btn[aria-selected=\"true\"]{background:var(--paper);border-color:var(--line);color:var(--ink);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent)}\n  .nai-s-rail-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n  .nai-s-rail-foot{margin-top:auto;padding-top:8px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:6px}\n  .nai-s-rail-ver{padding:0 10px;font-family:var(--mono);font-size:11px;color:var(--ink3);display:flex;align-items:center;gap:6px}\n}\n\n/* Split-pane desktop studio grids (>= 920px inside plugin page) */\n.nai-s-split{display:flex;flex-direction:column;gap:12px}\n.nai-s-split-left,.nai-s-split-right{display:flex;flex-direction:column;gap:12px;min-width:0}\n@media (min-width:920px){\n  .nai-s-page .nai-s-split-create{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(320px,.9fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-create>.nai-s-split-right{position:sticky;top:0}\n  .nai-s-page .nai-s-split-edit{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-edit>.nai-s-split-right{position:sticky;top:0}\n  .nai-s-page .nai-s-split-gallery{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(300px,.85fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-gallery>.nai-s-split-right{position:sticky;top:0}\n}\n\n/* VirtualGrid */\n.nai-s-vgrid{display:grid;align-content:start}\n.nai-s-vgrid .nai-s-shot{aspect-ratio:2/3}\n.nai-s-vgrid-scroll{scrollbar-width:thin}\n\n/* Unified DESIGN.md Picker Modals */\n.nai-s-modal-backdrop{position:fixed;inset:0;z-index:2147483000;background:rgba(8,9,11,.46);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:24px;animation:nai-fade .14s ease both}\n.nai-s-modal{width:min(800px,94vw);max-height:80vh;display:flex;flex-direction:column;overflow:hidden;border-radius:var(--r-md);border:1px solid var(--line);background:var(--paper);color:var(--ink);box-shadow:0 16px 48px rgba(0,0,0,.28);animation:nai-rise-in .16s ease both}\n.nai-s-modal-head{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-modal-grid{padding:12px;overflow-y:auto;flex:1 1 auto;min-height:0;display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(132px,1fr))}\n.nai-s-modal-card{padding:6px;cursor:pointer;text-align:left;border-radius:var(--r-sm);border:1px solid var(--line);background:var(--paper);color:var(--ink);transition:border-color .12s,background .12s}\n.nai-s-modal-card:hover{background:var(--hover);border-color:var(--line-strong)}\n.nai-s-modal-card[data-selected=\"1\"]{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}\n.nai-s-modal-card>img{display:block;width:100%;height:120px;object-fit:contain;border-radius:4px;background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-modal-card-name{margin-top:6px;font-size:11px;color:var(--ink3);word-break:break-all;line-height:1.35}\n\n/* Toast Stack */\n.nai-s-toasts{position:fixed;right:16px;bottom:16px;z-index:2147483300;display:flex;flex-direction:column;gap:8px;max-width:min(360px,calc(100vw - 32px));pointer-events:none}\n.nai-s-toast{pointer-events:auto;display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.16);animation:nai-rise-in .16s ease both}\n.nai-s-toast-msg{flex:1;min-width:0;word-break:break-word}\n.nai-s-toast-x{flex:none;border:0;background:none;color:var(--ink3);font:inherit;cursor:pointer;padding:0 2px}\n.nai-s-toast-x:hover{color:var(--ink)}\n\n/* Command Palette (Ctrl+K) */\n.nai-s-cmdk-backdrop{position:fixed;inset:0;z-index:2147483250;background:rgba(8,9,11,.46);backdrop-filter:blur(4px);display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;animation:nai-fade .12s ease both}\n.nai-s-cmdk{width:min(540px,94vw);max-height:66vh;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--paper);color:var(--ink);box-shadow:0 20px 60px rgba(0,0,0,.32);animation:nai-rise-in .14s ease both}\n.nai-s-cmdk-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line-soft)}\n.nai-s-cmdk-input{flex:1;min-width:0;border:0;outline:none;background:none;color:var(--ink);font:inherit;font-size:13.5px}\n.nai-s-cmdk-list{flex:1;min-height:0;overflow-y:auto;padding:6px}\n.nai-s-cmdk-empty{padding:24px 12px;text-align:center;color:var(--ink3);font-size:12px}\n.nai-s-cmdk-item{display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;border:0;border-radius:var(--r-sm);background:none;color:var(--ink);font:inherit;font-size:12.5px;text-align:left;cursor:pointer}\n.nai-s-cmdk-item[aria-selected=\"true\"]{background:var(--hover)}\n.nai-s-cmdk-group{flex:none;min-width:52px;font-size:11px;color:var(--ink3)}\n.nai-s-cmdk-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cmdk-hint{flex:none;color:var(--ink3);font-size:11px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cmdk-foot{display:flex;align-items:center;gap:6px;padding:6px 12px;border-top:1px solid var(--line-soft);background:var(--wash);color:var(--ink3);font-size:11px}\n\n/* Prompt Token & Weight Bar */\n.nai-s-tokenbar{display:flex;flex-direction:column;gap:6px;padding:6px 8px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-tokenbar-row{display:flex;align-items:center;gap:6px}\n.nai-s-tokenbar-acts{display:inline-flex;align-items:center;gap:2px}\n.nai-s-tokenbar-pills{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-wchip{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;border:1px solid var(--line);background:var(--paper);color:var(--ink2);font-size:10.5px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-wchip[data-neg=\"1\"]{border-color:color-mix(in srgb,var(--warn) 40%,var(--line));color:var(--warn)}\n.nai-s-wchip[data-kind=\"char\"]{border-color:var(--ink3);color:var(--ink)}\n\n/* Inpaint Canvas Zoom & Brush Cursor */\n.nai-s-canvas-viewport{overflow:auto;max-height:min(62vh,640px);border:1px solid var(--line);border-radius:var(--r-md);background:var(--wash);padding:8px;display:flex;justify-content:center}\n.nai-s-canvas-viewport .nai-s-canvas{border:0;flex:none;transform-origin:top center;transition:transform .14s ease}\n.nai-s-brush-ring{position:absolute;pointer-events:none;border-radius:50%;border:1.5px solid #ff3b30;box-shadow:0 0 0 1px rgba(255,255,255,.7);transform:translate(-50%,-50%);z-index:2}\n.nai-s-brush-ring[data-erase=\"1\"]{border-style:dashed;border-color:var(--ink)}\n\n/* Before / After Compare Slider */\n.nai-s-compare{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-compare-head{display:flex;align-items:center;gap:8px;font-size:12px}\n.nai-s-compare-stage{position:relative;overflow:hidden;border-radius:var(--r-sm);border:1px solid var(--line-soft);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px;cursor:ew-resize;user-select:none;touch-action:none;max-height:min(52vh,520px);display:flex;align-items:center;justify-content:center}\n.nai-s-compare-stage:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-compare-img{display:block;width:100%;max-height:min(52vh,520px);object-fit:contain;pointer-events:none}\n.nai-s-compare-clip{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}\n.nai-s-compare-divider{position:absolute;top:0;bottom:0;width:1.5px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.45);transform:translateX(-50%);pointer-events:none}\n.nai-s-compare-handle{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:var(--primary);color:var(--on-primary);border:1.5px solid #fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35)}\n.nai-s-compare-tag{position:absolute;bottom:8px;padding:2px 7px;border-radius:4px;background:rgba(12,14,18,.72);color:#fff;font-size:11px;pointer-events:none}\n.nai-s-compare-tag[data-side=\"before\"]{left:8px}\n.nai-s-compare-tag[data-side=\"after\"]{right:8px}\n\n/* Session Timeline */\n.nai-s-timeline{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-timeline-head{display:flex;align-items:center;gap:6px;font-size:12px}\n.nai-s-timeline-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto}\n.nai-s-tl-item{display:flex;align-items:center;gap:8px;padding:6px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-tl-thumb{flex:none;width:36px;height:48px;padding:0;border:0;border-radius:4px;overflow:hidden;cursor:pointer;background:var(--paper)}\n.nai-s-tl-thumb>img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-tl-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}\n.nai-s-tl-meta{font-size:10.5px;color:var(--ink3);display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nai-s-tl-diff{padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}\n.nai-s-tl-prompt{font-size:11.5px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)}\n\n/* Inline Gallery Inspector (Wide Desktop) */\n.nai-s-inspector{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-inspector-art{position:relative;border-radius:var(--r-sm);overflow:hidden;background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px;cursor:zoom-in}\n.nai-s-inspector-art>img{display:block;width:100%;max-height:min(48vh,460px);object-fit:contain}\n.nai-s-inspector-zoom{position:absolute;top:8px;right:8px;width:28px;height:28px;border:0;border-radius:50%;background:rgba(10,12,16,.58);color:#fff;font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center}\n.nai-s-inspector-name{font-size:12px;font-weight:600;word-break:break-all}\n.nai-s-gal-tile[data-inspected=\"1\"]{box-shadow:0 0 0 2px var(--ink)}\n@media (max-width:919px){\n  .nai-s-gallery-inspector-col{display:none}\n}\n\n/* About & Auto-Update Tab */\n.nai-s-about{max-width:760px}\n.nai-s-about-card{display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent)}\n.nai-s-about-hero{display:flex;flex-direction:column;gap:4px}\n.nai-s-about-title-wrap{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-about-name{font-size:15px;font-weight:600;letter-spacing:-.01em}\n.nai-s-about-kv{display:grid;grid-template-columns:88px minmax(0,1fr);gap:6px 12px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft)}\n.nai-s-progress{display:flex;flex-direction:column;gap:6px}\n.nai-s-progress-track{height:6px;border-radius:3px;background:var(--wash);overflow:hidden;border:1px solid var(--line-soft)}\n.nai-s-progress-bar{height:100%;background:var(--primary);border-radius:3px;transition:width .2s ease}\n.nai-s-progress-bar[data-indeterminate=\"1\"]{animation:nai-pulse 1.3s ease-in-out infinite}\n.nai-s-release-notes{margin:0;max-height:240px;overflow:auto;padding:8px 10px;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}\n\n\n/* ---- v1.0.2: Virtual folders, Danbooru online tags, Precise Reference & inline char editor ---- */\n.nai-s-folderbar {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.nai-s-chip-add {\n  border-style: dashed;\n  color: var(--ink3);\n}\n.nai-s-artist-wrap {\n  display: flex;\n  align-items: stretch;\n  gap: 4px;\n}\n.nai-s-artist-wrap > .nai-s-artist {\n  flex: 1;\n  min-width: 0;\n}\n.nai-s-artist-folder-sel {\n  width: 82px;\n  min-width: 64px;\n  font-size: 11px;\n  padding: 2px 4px;\n  border-radius: 6px;\n}\n.nai-s-char-inline-edit {\n  margin-top: 8px;\n  border-left: 2px solid var(--accent, var(--ink));\n}\n.nai-s-pref-row {\n  display: flex;\n  gap: 10px;\n  padding: 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg2);\n}\n.nai-s-pref-thumb {\n  width: 64px;\n  height: 86px;\n  object-fit: cover;\n  border-radius: 6px;\n  border: 1px solid var(--line);\n  flex-shrink: 0;\n  background: var(--bg);\n}\n.nai-s-pref-body {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n.nai-s-pref-name {\n  font-size: 12px;\n  font-weight: 600;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-pref-picker {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));\n  gap: 6px;\n  max-height: 200px;\n  overflow-y: auto;\n  padding: 6px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg);\n}\n.nai-s-pref-pick {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 3px;\n  padding: 3px;\n  border: 1px solid var(--line);\n  border-radius: 6px;\n  background: var(--bg2);\n  color: var(--ink);\n  cursor: pointer;\n  font-size: 11px;\n}\n.nai-s-pref-pick:hover {\n  border-color: var(--ink3);\n}\n.nai-s-pref-pick img {\n  width: 100%;\n  height: 68px;\n  object-fit: cover;\n  border-radius: 4px;\n}\n.nai-s-pref-pick span {\n  width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  text-align: center;\n}\n.nai-s-db-count {\n  font-size: 10px;\n  color: var(--ink3);\n  margin-left: 4px;\n}\n\n\n/* ---- v1.0.3: Visual aspect-ratio icon picker, top sampling strip & saved precise-ref presets ---- */\n.nai-s-sampling-dock {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 10px 12px;\n  border: 1px solid var(--line);\n  border-radius: 10px;\n  background: var(--bg2);\n}\n.nai-s-sampling-dock-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  cursor: pointer;\n  user-select: none;\n}\n.nai-s-sampling-dock-title {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--ink);\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n}\n.nai-s-sampling-dock-meta {\n  flex: 1;\n  min-width: 0;\n  text-align: right;\n  font-size: 11px;\n  color: var(--ink3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-ratios {\n  display: grid;\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n  gap: 8px;\n}\n.nai-s-ratio-btn {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 10px;\n  border: 1px solid var(--line);\n  border-radius: 9px;\n  background: var(--bg);\n  color: var(--ink2);\n  cursor: pointer;\n  text-align: left;\n  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 120ms ease;\n}\n.nai-s-ratio-btn:hover {\n  border-color: var(--ink3);\n  color: var(--ink);\n}\n.nai-s-ratio-btn:active {\n  transform: scale(0.985);\n}\n.nai-s-ratio-btn[aria-pressed='true'] {\n  border-color: var(--ink);\n  background: var(--bg2);\n  color: var(--ink);\n  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--ink);\n}\n.nai-s-ratio-icon {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex-shrink: 0;\n  width: 26px;\n  height: 26px;\n  border-radius: 6px;\n  background: color-mix(in srgb, var(--ink) 5%, transparent);\n}\n.nai-s-ratio-btn[aria-pressed='true'] .nai-s-ratio-icon {\n  background: color-mix(in srgb, var(--ink) 11%, transparent);\n}\n.nai-s-ratio-meta {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  gap: 1px;\n}\n.nai-s-ratio-title {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  font-size: 12px;\n  font-weight: 600;\n  line-height: 1.2;\n}\n.nai-s-ratio-tag {\n  font-size: 10px;\n  font-weight: 500;\n  padding: 1px 4px;\n  border-radius: 4px;\n  background: color-mix(in srgb, var(--ink) 7%, transparent);\n  color: var(--ink3);\n}\n.nai-s-ratio-btn[aria-pressed='true'] .nai-s-ratio-tag {\n  background: var(--ink);\n  color: var(--bg);\n}\n.nai-s-ratio-dim {\n  font-size: 10.5px;\n  color: var(--ink3);\n  line-height: 1.2;\n  white-space: nowrap;\n}\n.nai-s-ratios-compact .nai-s-ratio-btn {\n  padding: 6px 8px;\n  gap: 6px;\n}\n.nai-s-ratios-compact .nai-s-ratio-icon {\n  width: 22px;\n  height: 22px;\n}\n.nai-s-sampling-dock-body {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding-top: 8px;\n  border-top: 1px solid var(--line);\n}\n.nai-s-pref-box {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 8px 10px;\n  border-top: 1px solid var(--line);\n  background: color-mix(in srgb, var(--ink) 2%, transparent);\n}\n.nai-s-pref-pick-wrap {\n  position: relative;\n  display: flex;\n}\n.nai-s-pref-pick-wrap > .nai-s-pref-pick {\n  width: 100%;\n}\n.nai-s-pref-pick-del {\n  position: absolute;\n  top: 2px;\n  right: 2px;\n  width: 18px;\n  height: 18px;\n  border-radius: 99px;\n  border: none;\n  background: rgba(0, 0, 0, 0.62);\n  color: #fff;\n  font-size: 12px;\n  line-height: 1;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n}\n.nai-s-pref-pick-del:hover {\n  background: var(--bad, #d33);\n}\n\n/* ---- v1.0.4: Standalone ref card, Quota Gauge, 3-View Artist Gallery & Render Motion ---- */\n.nai-s-ref-card {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 10px 12px;\n  border: 1px solid var(--line);\n  border-radius: var(--r-md);\n  background: var(--paper);\n}\n.nai-s-composer-bar-meta {\n  border-bottom: 1px solid var(--line-soft);\n}\n\n/* Header Quota Gauge & Popover */\n.nai-s-quota-wrap {\n  position: relative;\n  flex: none;\n}\n.nai-s-quota-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  height: 24px;\n  padding: 0 8px;\n  border: 1px solid var(--line);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n  color: var(--ink2);\n  font: inherit;\n  font-size: 11px;\n  cursor: pointer;\n  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;\n}\n.nai-s-quota-pill:hover,\n.nai-s-quota-pill[aria-expanded='true'] {\n  border-color: var(--line-strong);\n  color: var(--ink);\n  background: var(--paper);\n}\n.nai-s-quota-pill:focus-visible {\n  outline: none;\n  box-shadow: var(--focus);\n}\n.nai-s-quota-mini {\n  display: inline-flex;\n  flex-direction: column;\n  gap: 2px;\n  line-height: 1;\n}\n.nai-s-quota-minibar {\n  display: flex;\n  width: 34px;\n  height: 3px;\n  border-radius: 99px;\n  overflow: hidden;\n  background: color-mix(in srgb, var(--ink) 12%, transparent);\n}\n.nai-s-quota-minibar-anlas {\n  width: 40px;\n}\n.nai-s-quota-minifill {\n  height: 100%;\n  border-radius: 99px;\n  background: var(--ok);\n  transition: width 220ms ease;\n}\n.nai-s-quota-minifill[data-tone='warn'] { background: var(--warn); }\n.nai-s-quota-minifill[data-tone='bad'] { background: var(--bad); }\n.nai-s-quota-minifill[data-tone='muted'] { background: var(--ink3); }\n.nai-s-quota-kcount {\n  padding: 1px 4px;\n  border-radius: 4px;\n  background: color-mix(in srgb, var(--ink) 8%, transparent);\n  color: var(--ink3);\n  font-size: 10px;\n}\n\n.nai-s-quota-pop {\n  position: absolute;\n  top: calc(100% + 6px);\n  right: 0;\n  z-index: 2147482900;\n  width: min(328px, calc(100vw - 24px));\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding: 12px;\n  border: 1px solid var(--line-strong);\n  border-radius: var(--r-md);\n  background: var(--paper);\n  color: var(--ink);\n  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.22);\n  animation: nai-rise-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;\n}\n.nai-s-quota-pop-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12.5px;\n}\n.nai-s-qtier {\n  display: inline-flex;\n  align-items: center;\n  height: 18px;\n  padding: 0 6px;\n  border-radius: 99px;\n  background: color-mix(in srgb, var(--ink) 8%, transparent);\n  color: var(--ink2);\n  font-family: var(--mono);\n  font-size: 10.5px;\n  font-weight: 600;\n}\n.nai-s-quota-hero {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.nai-s-quota-ring-row {\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 8px 10px;\n  border: 1px solid var(--line-soft);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n}\n.nai-s-quota-ring-box {\n  position: relative;\n  flex: none;\n  width: 64px;\n  height: 64px;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n.nai-s-quota-ring-arc {\n  stroke: var(--ok);\n  transition: stroke-dashoffset 320ms cubic-bezier(0.16, 1, 0.3, 1), stroke 200ms ease;\n}\n.nai-s-quota-ring-box[data-tone='warn'] .nai-s-quota-ring-arc { stroke: var(--warn); }\n.nai-s-quota-ring-box[data-tone='bad'] .nai-s-quota-ring-arc { stroke: var(--bad); }\n.nai-s-quota-ring-box[data-tone='muted'] .nai-s-quota-ring-arc { stroke: var(--ink4); }\n.nai-s-quota-ring-val {\n  position: absolute;\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--ink);\n}\n.nai-s-quota-ring-info {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n.nai-s-quota-sec-title {\n  font-size: 12px;\n  font-weight: 600;\n  color: var(--ink);\n}\n.nai-s-quota-ok {\n  font-size: 11.5px;\n  color: var(--ok);\n  font-weight: 500;\n}\n.nai-s-quota-eta {\n  font-size: 11.5px;\n  color: var(--ink2);\n}\n.nai-s-quota-anlas-card {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 8px 10px;\n  border: 1px solid var(--line-soft);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n}\n.nai-s-qbar-track {\n  display: flex;\n  height: 5px;\n  flex: 1;\n  min-width: 44px;\n  border-radius: 99px;\n  overflow: hidden;\n  background: color-mix(in srgb, var(--ink) 10%, transparent);\n}\n.nai-s-qbar-lg {\n  height: 7px;\n}\n.nai-s-qbar-fill {\n  height: 100%;\n  border-radius: 99px;\n  background: var(--ok);\n  transition: width 220ms ease;\n}\n.nai-s-qbar-fill[data-tone='warn'] { background: var(--warn); }\n.nai-s-qbar-fill[data-tone='bad'] { background: var(--bad); }\n.nai-s-qbar-seg[data-seg='fixed'] {\n  height: 100%;\n  background: var(--ink);\n}\n.nai-s-qbar-seg[data-seg='purchased'] {\n  height: 100%;\n  background: var(--ok);\n}\n.nai-s-quota-legend {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n  font-size: 11px;\n  color: var(--ink2);\n}\n.nai-s-quota-leg-item {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n.nai-s-quota-swatch {\n  display: inline-block;\n  width: 8px;\n  height: 8px;\n  border-radius: 2px;\n}\n.nai-s-quota-swatch[data-seg='fixed'] { background: var(--ink); }\n.nai-s-quota-swatch[data-seg='purchased'] { background: var(--ok); }\n.nai-s-quota-pool {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding-top: 6px;\n  border-top: 1px solid var(--line-soft);\n}\n.nai-s-qlist {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n.nai-s-qrow {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 6px 8px;\n  border: 1px solid var(--line-soft);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n}\n.nai-s-qrow-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12px;\n}\n.nai-s-qrow-name {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-weight: 500;\n}\n.nai-s-qrow-bars {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));\n  gap: 6px 10px;\n  align-items: center;\n}\n.nai-s-qrow-meter {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n}\n.nai-s-qrow-lbl {\n  font-size: 10.5px;\n  color: var(--ink2);\n  flex: none;\n}\n.nai-s-qrow-sub {\n  font-size: 10px;\n  color: var(--ink3);\n  flex: none;\n}\n\n/* 3-View Artist Gallery & Smart Filter Bar */\n.nai-s-artgal {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.nai-s-artgal-bar {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n.nai-s-artgal-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  flex: 1 1 200px;\n}\n.nai-s-artgal-tools {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.nai-s-artgal-src {\n  width: auto !important;\n  max-width: 150px;\n  height: 26px !important;\n  padding: 0 6px !important;\n  font-size: 11.5px !important;\n}\n.nai-s-viewseg {\n  display: inline-flex;\n  align-items: center;\n  padding: 2px;\n  border: 1px solid var(--line);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n  gap: 2px;\n}\n.nai-s-viewbtn {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 22px;\n  padding: 0 7px;\n  border: 0;\n  border-radius: 6px;\n  background: none;\n  color: var(--ink3);\n  font: inherit;\n  font-size: 11.5px;\n  cursor: pointer;\n  transition: background 120ms ease, color 120ms ease;\n}\n.nai-s-viewbtn:hover {\n  color: var(--ink);\n}\n.nai-s-viewbtn[aria-pressed='true'] {\n  background: var(--paper);\n  color: var(--ink);\n  font-weight: 600;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);\n}\n\n/* Poster View (3:4 photo + scrim + overlaid text + editorial coverless poster) */\n.nai-s-artposters {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));\n  gap: 10px;\n  max-height: min(64vh, 660px);\n  overflow-y: auto;\n  padding: 2px;\n}\n.nai-s-artposters.is-compact {\n  grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));\n  max-height: min(52vh, 480px);\n}\n@media (min-width: 1100px) {\n  .nai-s-page .nai-s-artposters:not(.is-compact) {\n    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));\n  }\n}\n.nai-s-artposter-fallback {\n  position: absolute;\n  inset: 0;\n  display: flex;\n  flex-direction: column;\n  justify-content: flex-start;\n  gap: 6px;\n  padding: 34px 10px 44px;\n  background: linear-gradient(155deg, hsl(var(--hue, 220) 32% 24%), hsl(calc(var(--hue, 220) + 28) 26% 14%));\n  color: rgba(255, 255, 255, 0.86);\n  overflow: hidden;\n}\n.nai-s-artposter-wm {\n  position: absolute;\n  right: -4px;\n  top: 10px;\n  font-size: 46px;\n  font-weight: 800;\n  line-height: 1;\n  letter-spacing: -0.04em;\n  color: rgba(255, 255, 255, 0.08);\n  pointer-events: none;\n  user-select: none;\n}\n.nai-s-artposter-authors {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  font-size: 10.5px;\n  line-height: 1.35;\n  color: rgba(255, 255, 255, 0.78);\n  z-index: 1;\n}\n.nai-s-artposter-author {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-artposter-snip {\n  font-size: 10px;\n  line-height: 1.4;\n  color: rgba(255, 255, 255, 0.65);\n  display: -webkit-box;\n  -webkit-line-clamp: 3;\n  -webkit-box-orient: vertical;\n  overflow: hidden;\n  word-break: break-word;\n  z-index: 1;\n}\n.nai-s-artposter-tags {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  margin-top: auto;\n  z-index: 1;\n}\n.nai-s-artposter-tags > i {\n  font-style: normal;\n  font-size: 10px;\n  padding: 1px 5px;\n  border-radius: 4px;\n  background: rgba(255, 255, 255, 0.14);\n  color: rgba(255, 255, 255, 0.92);\n}\n.nai-s-artcard[data-busy='1'] .nai-s-stylecard-art::after {\n  content: '';\n  position: absolute;\n  inset: 0;\n  background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, 0.22) 50%, transparent 75%);\n  background-size: 220% 100%;\n  animation: nai-shimmer 1.3s linear infinite;\n}\n.nai-s-artcard-active {\n  position: absolute;\n  left: 8px;\n  bottom: 46px;\n  padding: 1px 6px;\n  border-radius: 99px;\n  background: rgba(255, 255, 255, 0.92);\n  color: #0f1115;\n  font-size: 10px;\n  font-weight: 700;\n  pointer-events: none;\n  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);\n}\n.nai-s-artcard-fav {\n  position: absolute;\n  top: 7px;\n  left: 7px;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 0;\n  border-radius: 50%;\n  background: rgba(10, 12, 16, 0.48);\n  backdrop-filter: blur(6px);\n  color: rgba(255, 255, 255, 0.82);\n  font-size: 12px;\n  line-height: 1;\n  cursor: pointer;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  opacity: 0;\n  transition: opacity 140ms ease, transform 120ms ease, color 120ms ease;\n}\n.nai-s-artcard-fav[data-on='1'] {\n  opacity: 1;\n  color: #fbbf24;\n}\n.nai-s-artcard:hover .nai-s-artcard-fav,\n.nai-s-artcard-fav:focus-visible {\n  opacity: 1;\n}\n.nai-s-artcard-acts {\n  position: absolute;\n  top: 7px;\n  right: 7px;\n  display: flex;\n  gap: 4px;\n  opacity: 0;\n  transition: opacity 140ms ease;\n}\n.nai-s-artcard:hover .nai-s-artcard-acts,\n.nai-s-artcard:focus-within .nai-s-artcard-acts {\n  opacity: 1;\n}\n.nai-s-artcard-act {\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 0;\n  border-radius: 50%;\n  background: rgba(10, 12, 16, 0.56);\n  backdrop-filter: blur(6px);\n  color: #fff;\n  font-size: 11.5px;\n  line-height: 1;\n  cursor: pointer;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n.nai-s-artcard-act:hover:not(:disabled) {\n  background: rgba(10, 12, 16, 0.84);\n}\n@media (hover: none) {\n  .nai-s-artcard-fav,\n  .nai-s-artcard-acts {\n    opacity: 1;\n  }\n}\n\n/* Grid View (clean photo top + structured caption below) */\n.nai-s-artgrid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(154px, 1fr));\n  gap: 9px;\n  max-height: min(64vh, 660px);\n  overflow-y: auto;\n  padding: 2px;\n}\n.nai-s-artgrid.is-compact {\n  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));\n  max-height: min(52vh, 480px);\n}\n.nai-s-artgrid-card {\n  display: flex;\n  flex-direction: column;\n  border: 1px solid var(--line);\n  border-radius: var(--r-md);\n  background: var(--paper);\n  overflow: hidden;\n  transition: border-color 140ms ease, box-shadow 140ms ease;\n}\n.nai-s-artgrid-card:hover {\n  border-color: var(--line-strong);\n}\n.nai-s-artgrid-card[data-selected='1'] {\n  border-color: var(--ink);\n  box-shadow: 0 0 0 1px var(--ink);\n}\n.nai-s-artgrid-main {\n  display: flex;\n  flex-direction: column;\n  flex: 1;\n  padding: 0;\n  border: 0;\n  background: none;\n  color: inherit;\n  font: inherit;\n  text-align: left;\n  cursor: pointer;\n}\n.nai-s-artgrid-thumb {\n  position: relative;\n  width: 100%;\n  aspect-ratio: 4 / 3;\n  overflow: hidden;\n  background: var(--wash);\n}\n.nai-s-artgrid-thumb > img {\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n  display: block;\n}\n.nai-s-artgrid-body {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  padding: 7px 8px 5px;\n}\n.nai-s-artgrid-title {\n  font-size: 12px;\n  font-weight: 600;\n  line-height: 1.3;\n  display: -webkit-box;\n  -webkit-line-clamp: 1;\n  -webkit-box-orient: vertical;\n  overflow: hidden;\n  word-break: break-all;\n}\n.nai-s-artgrid-sub {\n  font-size: 10.5px;\n  color: var(--ink3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-artgrid-foot {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  padding: 4px 7px 6px;\n  border-top: 1px solid var(--line-soft);\n  background: var(--wash);\n}\n\n/* Enhanced List View */\n.nai-s-artlist {\n  grid-template-columns: minmax(0, 1fr);\n}\n@media (min-width: 1100px) {\n  .nai-s-page .nai-s-artlist {\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n  }\n}\n.nai-s-artlist-fav,\n.nai-s-artlist-icon {\n  flex: none;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 0;\n  border-radius: 6px;\n  background: none;\n  color: var(--ink3);\n  font-size: 12px;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  align-self: center;\n}\n.nai-s-artlist-fav:hover,\n.nai-s-artlist-icon:hover:not(:disabled) {\n  background: var(--hover);\n  color: var(--ink);\n}\n.nai-s-artlist-fav[data-on='1'],\n.nai-s-artlist-icon[data-on='1'] {\n  color: #d97706;\n}\n.nai-s-artlist-row1 {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.nai-s-artlist-row1 > b {\n  font-weight: 600;\n  font-size: 12.5px;\n}\n.nai-s-artlist-sub {\n  display: block;\n  font-size: 10.5px;\n  color: var(--ink3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-arttag-mini {\n  display: inline-flex;\n  align-items: center;\n  padding: 0 5px;\n  height: 16px;\n  border-radius: 4px;\n  background: color-mix(in srgb, var(--ink) 7%, transparent);\n  color: var(--ink2);\n  font-size: 10px;\n  font-weight: 500;\n}\n.nai-s-artid-mini {\n  font-size: 10px;\n  color: var(--ink4);\n}\n\n/* Shimmer Render Canvas & Motion Polish */\n.nai-s-render-canvas {\n  position: relative;\n  width: 100%;\n  max-height: min(46vh, 480px);\n  border: 1px solid var(--line);\n  border-radius: var(--r-md);\n  background: var(--wash);\n  overflow: hidden;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  gap: 8px;\n  padding: 18px;\n  text-align: center;\n  animation: nai-rise-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;\n}\n.nai-s-render-canvas::before {\n  content: '';\n  position: absolute;\n  inset: 0;\n  background: linear-gradient(\n    110deg,\n    transparent 20%,\n    color-mix(in srgb, var(--ink) 6%, transparent) 48%,\n    transparent 76%\n  );\n  background-size: 220% 100%;\n  animation: nai-shimmer 1.6s linear infinite;\n  pointer-events: none;\n}\n.nai-s-render-stage {\n  position: relative;\n  z-index: 1;\n  font-size: 13px;\n  font-weight: 600;\n  color: var(--ink);\n}\n.nai-s-render-meta {\n  position: relative;\n  z-index: 1;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  flex-wrap: wrap;\n  font-size: 11px;\n  color: var(--ink3);\n}\n.nai-s-render-bar {\n  position: relative;\n  z-index: 1;\n  width: min(200px, 80%);\n  height: 4px;\n  border-radius: 99px;\n  background: color-mix(in srgb, var(--ink) 12%, transparent);\n  overflow: hidden;\n}\n.nai-s-render-bar > span {\n  display: block;\n  height: 100%;\n  border-radius: 99px;\n  background: var(--ink);\n  transition: width 240ms ease;\n}\n.nai-s-shot[data-fresh='1'] img {\n  animation: nai-develop 320ms cubic-bezier(0.16, 1, 0.3, 1) both;\n}\n.nai-s-style[data-pulse='1'] {\n  animation: nai-style-pulse 460ms cubic-bezier(0.16, 1, 0.3, 1);\n}\n@keyframes nai-shimmer {\n  from { background-position: 120% 0; }\n  to { background-position: -120% 0; }\n}\n@keyframes nai-develop {\n  from {\n    opacity: 0;\n    filter: blur(10px);\n    transform: scale(0.985);\n  }\n  to {\n    opacity: 1;\n    filter: none;\n    transform: none;\n  }\n}\n@keyframes nai-style-pulse {\n  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ink) 32%, transparent); }\n  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 16%, transparent); border-color: var(--ink); }\n  100% { box-shadow: none; }\n}\n"
+      module.exports = ".nai-s{--ink:var(--dsw-alias-label-primary,#0f1115);--ink2:var(--dsw-alias-label-secondary,#61666b);--ink3:var(--dsw-alias-label-tertiary,#81858c);--ink4:var(--dsw-alias-label-caption,#adb2b8);--line:var(--dsw-alias-border-l2,rgba(0,0,0,.1));--line-soft:var(--dsw-alias-border-l1,rgba(0,0,0,.04));--line-strong:var(--dsw-alias-border-l4,rgba(0,0,0,.16));--paper:var(--dsw-alias-bg-layer-1,#fff);--wash:var(--dsw-alias-bg-module-platform,#f5f6f7);--bg:var(--paper);--bg2:var(--wash);--hover:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));--press:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));--primary:var(--dsw-alias-brand-primary,#0f1115);--on-primary:var(--dsw-alias-label-primary-foreground,#fff);--ok:#1f9d55;--warn:#c27c0e;--bad:#d93025;--r-sm:var(--dsw-radius-sm,8px);--r-md:var(--dsw-radius-md,12px);--mono:var(--dsw-font-markdown-code-font-family,\"SF Mono\",Consolas,monospace);--focus:0 0 0 2px var(--paper),0 0 0 4px var(--ink3);display:flex;flex-direction:column;height:100%;min-height:0;font-size:13px;line-height:1.5;color:var(--ink);background:var(--paper)}\n.nai-s *{box-sizing:border-box}\n.nai-s [hidden]{display:none!important}\n.nai-s-head{flex:none;border-bottom:1px solid var(--line-soft)}\n.nai-s-status{display:flex;align-items:center;gap:8px;width:100%;padding:10px 14px 4px;border:0;background:none;color:var(--ink2);font:inherit;font-size:11.5px;letter-spacing:.01em;text-align:left;cursor:pointer}\n.nai-s-status:hover .nai-s-status-txt{color:var(--ink)}\n.nai-s-status:focus-visible{outline:none;box-shadow:var(--focus);border-radius:var(--r-sm)}\n.nai-s-status-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-mono{font-family:var(--mono);font-size:11.5px;letter-spacing:-.01em}\n.nai-s-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--ink4)}\n.nai-s-dot[data-ok=\"1\"]{background:var(--ok)}\n.nai-s-dot[data-ok=\"0\"]{background:var(--bad)}\n.nai-s-dot[data-ok=\"w\"]{background:var(--warn)}\n.nai-s-nav{display:flex;gap:2px;padding:4px 10px 0}\n.nai-s-tab{position:relative;flex:1;padding:9px 4px 10px;border:0;background:none;color:var(--ink3);font:inherit;font-size:13px;cursor:pointer;border-radius:var(--r-sm) var(--r-sm) 0 0}\n.nai-s-tab:hover{color:var(--ink)}\n.nai-s-tab[aria-selected=\"true\"]{color:var(--ink);font-weight:600}\n.nai-s-tab[aria-selected=\"true\"]::after{content:\"\";position:absolute;left:22%;right:22%;bottom:-1px;height:2px;border-radius:2px;background:var(--ink)}\n.nai-s-tab:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-flash{display:flex;gap:8px;align-items:flex-start;margin:8px 14px 0;padding:8px 11px;border-radius:var(--r-md);font-size:12px;line-height:1.5;word-break:break-word}\n.nai-s-flash[data-tone=\"bad\"]{background:color-mix(in srgb,var(--bad) 9%,transparent);color:var(--bad)}\n.nai-s-flash[data-tone=\"ok\"]{background:color-mix(in srgb,var(--ok) 10%,transparent);color:var(--ok)}\n.nai-s-flash>span{flex:1}\n.nai-s-flash>button{flex:none;border:0;background:none;color:inherit;font:inherit;cursor:pointer;opacity:.7;padding:0 2px}\n.nai-s-body{flex:1;min-height:0;overflow-y:auto;padding:14px 14px 34px;scrollbar-gutter:stable}\n/* 插件页位置：自适应宽度。窄窗口等同于侧栏；宽窗口放宽容器并加列。 */\n.nai-s-page{height:100%;width:100%;max-width:clamp(720px,94vw,1120px);margin:0 auto;border-left:1px solid var(--line-soft);border-right:1px solid var(--line-soft);background:var(--paper)}\n.nai-s-page .nai-s-body{padding:16px 22px 44px}\n.nai-s-page .nai-s-row{gap:12px}\n.nai-s-page .nai-s-pane,.nai-s-page .nai-s-stack{gap:12px}\n@media (min-width:1100px){\n  .nai-s-page{max-width:1240px}\n  .nai-s-page .nai-s-grid{grid-template-columns:repeat(3,minmax(0,1fr))}\n  .nai-s-page .nai-s-body{padding:18px 26px 48px}\n  /* 宽屏下导航不拉成一整排巨大的页签，靠左紧凑排列。 */\n  .nai-s-page .nai-s-nav{justify-content:flex-start;padding-left:14px}\n  .nai-s-page .nai-s-tab{flex:0 0 auto;padding-left:16px;padding-right:16px}\n}\n@media (min-width:1440px){\n  .nai-s-page{max-width:1520px}\n  .nai-s-page .nai-s-grid{grid-template-columns:repeat(4,minmax(0,1fr))}\n  .nai-s-page .nai-s-body{padding:20px 30px 56px}\n}\n.nai-s-pane{display:flex;flex-direction:column;gap:12px}\n.nai-s-stack{display:flex;flex-direction:column;gap:12px}\n.nai-s-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-sp{flex:1}\n.nai-s-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px}\n.nai-s-grid>.nai-s-wide{grid-column:1/-1}\n.nai-s-field{display:flex;flex-direction:column;gap:4px;min-width:0}\n.nai-s-label{font-size:11px;font-weight:500;letter-spacing:.04em;color:var(--ink3)}\n.nai-s-hint{margin:0;font-size:11.5px;line-height:1.55;color:var(--ink3)}\n.nai-s-hint code,.nai-s-cmd{font-family:var(--mono);font-size:11.5px}\n.nai-s-cmd{display:block;padding:7px 9px;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);user-select:all;word-break:break-all}\n.nai-s-path{font-family:var(--mono);font-size:11px;color:var(--ink3);word-break:break-all}\n.nai-s-in{width:100%;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font:inherit;font-size:13px;outline:none;transition:border-color .12s}\n.nai-s-in.nai-s-mono{font-family:var(--mono);font-size:12px}\ntextarea.nai-s-in{height:auto;padding:7px 9px;resize:vertical;line-height:1.5}\nselect.nai-s-in{padding-right:4px}\n.nai-s-in:hover{border-color:var(--line-strong)}\n.nai-s-in:focus{border-color:var(--ink3);box-shadow:0 0 0 3px color-mix(in srgb,var(--ink3) 16%,transparent)}\ninput[type=range].nai-s-range{width:100%;accent-color:var(--primary)}\n.nai-s-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:background .12s,border-color .12s,opacity .12s}\n.nai-s-btn:hover:not(:disabled){background:var(--hover);border-color:var(--line-strong)}\n.nai-s-btn:active:not(:disabled){background:var(--press)}\n.nai-s-btn:disabled{opacity:.45;cursor:default}\n.nai-s-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-btn[data-kind=\"primary\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--primary) 28%,transparent)}\n.nai-s-btn[data-kind=\"primary\"]:hover:not(:disabled){background:var(--primary);opacity:.86}\n.nai-s-btn[data-kind=\"ghost\"]{border-color:transparent;background:none;color:var(--ink2)}\n.nai-s-btn[data-kind=\"ghost\"]:hover:not(:disabled){color:var(--ink)}\n.nai-s-btn[data-kind=\"danger\"]:hover:not(:disabled){color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}\n.nai-s-btn[data-size=\"s\"]{height:24px;padding:0 8px;font-size:12px}\n.nai-s-btn[aria-pressed=\"true\"]{background:var(--press);border-color:var(--line-strong)}\n.nai-s-seg{display:flex;padding:2px;border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-seg>button{flex:1;height:26px;border:0;border-radius:calc(var(--r-sm) - 2px);background:none;color:var(--ink3);font:inherit;font-size:12px;cursor:pointer}\n.nai-s-seg>button:hover{color:var(--ink)}\n.nai-s-seg>button[aria-pressed=\"true\"]{background:var(--paper);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 1px var(--line-soft)}\n.nai-s-seg>button:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-composer{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden;transition:border-color .12s}\n.nai-s-composer:focus-within{border-color:var(--ink3);box-shadow:0 0 0 3px var(--hover)}\n.nai-s-composer textarea{display:block;width:100%;min-height:96px;padding:10px 12px;border:0;outline:none;resize:vertical;background:none;color:var(--ink);font-family:var(--mono);font-size:12.5px;line-height:1.6}\n.nai-s-composer-bar{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-composer-bar .nai-s-in{width:auto;height:28px}\n.nai-s-receipt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3)}\n/* 读图参数：单独一栏展示，不占用「当前提示词」的输入框 */\n.nai-s-reader{border:1px solid var(--line);border-radius:var(--r-md);background:var(--wash);padding:10px 12px;display:flex;flex-direction:column;gap:8px}\n.nai-s-reader-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-reader-head>strong{font-size:12px;font-weight:600;color:var(--ink2)}\n.nai-s-reader-file{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3);max-width:60%}\n.nai-s-reader-meta{display:flex;flex-wrap:wrap;gap:4px 6px}\n.nai-s-reader-field{display:flex;flex-direction:column;gap:3px}\n.nai-s-reader-field>span{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--ink3)}\n.nai-s-reader-val{max-height:96px;overflow:auto;margin:0;padding:7px 9px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font-family:var(--mono);font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word}\n.nai-s-reader-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nai-s-pills{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-pill{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:0;border-radius:11px;background:var(--wash);color:var(--ink2);font:inherit;font-size:11.5px}\n.nai-s-pill[data-tone=\"ok\"]{color:var(--ok);background:color-mix(in srgb,var(--ok) 10%,transparent)}\n.nai-s-pill[data-tone=\"warn\"]{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}\n.nai-s-pill[data-tone=\"bad\"]{color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent)}\nbutton.nai-s-pill{cursor:pointer}\nbutton.nai-s-pill:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-card{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent);transition:border-color .15s,box-shadow .15s}\n.nai-s-card:hover{border-color:var(--line-strong);box-shadow:0 2px 6px color-mix(in srgb,var(--ink) 7%,transparent)}\n.nai-s-card>summary{display:flex;align-items:baseline;gap:10px;padding:10px 12px;list-style:none;cursor:pointer;border-radius:var(--r-md)}\n.nai-s-card>summary::-webkit-details-marker{display:none}\n.nai-s-card>summary::before{content:\"\";flex:none;align-self:center;width:6px;height:6px;margin-right:-2px;border-right:1.5px solid var(--ink3);border-bottom:1.5px solid var(--ink3);transform:rotate(-45deg);transition:transform .15s}\n.nai-s-card[open]>summary::before{transform:rotate(45deg)}\n.nai-s-card>summary:hover{background:var(--hover)}\n.nai-s-card>summary:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-card-title{flex:none;font-size:13px;font-weight:600;letter-spacing:.01em}\n.nai-s-card-sum{flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3)}\n.nai-s-card-body{display:flex;flex-direction:column;gap:10px;padding:2px 12px 12px}\n.nai-s-switch{display:flex;align-items:flex-start;gap:10px}\n.nai-s-switch>div{flex:1;min-width:0}\n.nai-s-switch-name{font-size:13px}\n.nai-s-switch-btn{position:relative;flex:none;width:34px;height:20px;margin-top:1px;border:0;border-radius:10px;background:var(--line-strong);cursor:pointer;transition:background .15s}\n.nai-s-switch-btn::after{content:\"\";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}\n.nai-s-switch-btn[aria-checked=\"true\"]{background:var(--primary)}\n.nai-s-switch-btn[aria-checked=\"true\"]::after{transform:translateX(14px)}\n.nai-s-switch-btn:disabled{opacity:.5}\n.nai-s-switch-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-sect{display:flex;align-items:center;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line-soft);font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--ink3)}\n.nai-s-shot{position:relative;display:block;overflow:hidden;border-radius:var(--r-sm);border:1px solid var(--line-soft);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-shot img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-shot[data-hero=\"1\"]{height:min(46vh,520px)}\n.nai-s-shot[data-hero=\"1\"] img{object-fit:contain}\n.nai-s-shot-act{position:absolute;right:6px;bottom:6px;opacity:0;transition:opacity .12s}\n.nai-s-shot:hover .nai-s-shot-act,.nai-s-shot:focus-within .nai-s-shot-act{opacity:1}\n.nai-s-shot-act .nai-s-btn{height:24px;padding:0 9px;font-size:12px;background:color-mix(in srgb,var(--paper) 88%,transparent);backdrop-filter:blur(6px)}\n.nai-s-shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(82px,1fr));gap:6px}\n.nai-s-shots .nai-s-shot{aspect-ratio:2/3}\n.nai-s-empty{padding:30px 18px;border:1px dashed var(--line);border-radius:var(--r-md);background:color-mix(in srgb,var(--wash) 55%,transparent);color:var(--ink3);font-size:12px;line-height:1.6;text-align:center}\n.nai-s-pick{display:flex;gap:10px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:var(--r-md)}\n.nai-s-pick-thumb{flex:none;width:52px;height:72px;overflow:hidden;border-radius:6px;background:var(--wash)}\n.nai-s-pick-thumb img{width:100%;height:100%;object-fit:cover;display:block}\n.nai-s-pick-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}\n.nai-s-pick-name{font-size:12px;color:var(--ink2);word-break:break-all}\n.nai-s-canvas{position:relative;overflow:hidden;align-self:center;width:min(100%,calc(52vh * var(--ar,0.684)));border:1px solid var(--line);border-radius:var(--r-md);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-canvas canvas{display:block;width:100%;height:auto}\n.nai-s-canvas canvas+canvas{position:absolute;inset:0;height:100%;opacity:.45;cursor:crosshair;touch-action:none}\n.nai-s-artists{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;max-height:min(56vh,560px);overflow-y:auto;padding:1px}\n.nai-s-artist{display:flex;gap:8px;align-items:center;padding:5px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:none;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}\n.nai-s-artist:hover{background:var(--hover)}\n.nai-s-artist[aria-pressed=\"true\"]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}\n.nai-s-artist:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-artist img,.nai-s-artist-ph{flex:none;width:34px;height:48px;border-radius:4px;object-fit:cover;background:var(--wash)}\n.nai-s-artist-name{flex:1;min-width:0;line-height:1.35;word-break:break-word}\n.nai-s-current{display:flex;gap:10px;align-items:center;padding:8px;border-radius:var(--r-md);background:var(--wash)}\n.nai-s-current img{flex:none;width:44px;height:62px;border-radius:6px;object-fit:cover}\n.nai-s-chips{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-chip{display:inline-flex;align-items:baseline;gap:5px;height:26px;padding:0 10px;border:1px solid var(--line);border-radius:13px;background:none;color:var(--ink2);font:inherit;font-size:12px;cursor:pointer}\n.nai-s-chip:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-chip[aria-pressed=\"true\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}\n.nai-s-chip[data-missing=\"1\"]{border-style:dashed;color:var(--ink4)}\n.nai-s-chip:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-chip-n{font-family:var(--mono);font-size:10.5px;opacity:.75}\n.nai-s-hit{padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-md)}\n.nai-s-hit-head{display:flex;align-items:baseline;gap:8px}\n.nai-s-hit-title{flex:1;min-width:0;font-weight:600;word-break:break-word}\n.nai-s-hit-lib{flex:none;font-size:11px;color:var(--ink3)}\n.nai-s-hit-keys{margin-top:2px;font-size:11.5px;color:var(--ink3);word-break:break-word}\n.nai-s-hit pre{margin:8px 0 0;padding:8px 10px;max-height:9.5em;overflow:hidden;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}\n.nai-s-hit pre[data-open=\"1\"]{max-height:none}\n.nai-s-hit-acts{display:flex;gap:6px;margin-top:8px}\n.nai-s-keyrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:8px 0;border-top:1px solid var(--line-soft)}\n.nai-s-keyrow:first-child{border-top:0;padding-top:0}\n.nai-s-keyrow .nai-s-dot{grid-row:span 2}\n.nai-s-keyrow-acts{grid-row:span 2;display:flex;gap:4px}\n.nai-s-checks{display:flex;flex-direction:column;gap:3px;max-height:300px;overflow-y:auto;font-size:12px}\n.nai-s-check{display:flex;gap:7px;align-items:baseline}\n.nai-s-check>.nai-s-dot{align-self:center}\n.nai-s-check-name{flex:1;min-width:0}\n.nai-s-check-detail{display:block;color:var(--ink3);font-size:11px;word-break:break-all}\n.nai-s-savebar{flex:none;display:flex;align-items:center;gap:8px;padding:9px 14px;border-top:1px solid var(--line);background:var(--wash)}\n.nai-s-savebar>span{flex:1;font-size:12px;color:var(--ink2)}\n@container (max-width:300px){.nai-s-grid{grid-template-columns:minmax(0,1fr)}.nai-s-artists{grid-template-columns:minmax(0,1fr)}}\n.nai-s-write{border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden;transition:border-color .12s}\n.nai-s-write:focus-within{border-color:var(--ink3);box-shadow:0 0 0 3px var(--hover)}\n.nai-s-write[data-drop=\"1\"]{border-color:var(--ink);border-style:dashed}\n/* 氛围转移 strip: one quiet line while empty, a card once a reference is in. */\n.nai-s-vibe{display:flex;flex-direction:column;gap:6px;margin:0 0 8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);transition:border-color .12s}\n.nai-s-vibe[data-drop=\"1\"]{border-color:var(--ink);border-style:dashed}\n.nai-s-vibe[data-on=\"1\"]{background:var(--wash)}\n.nai-s-vibe-head{display:flex;align-items:center;gap:8px}\n.nai-s-vibe-title{font-size:12px;font-weight:600;color:var(--ink2);letter-spacing:.02em}\n.nai-s-vibe-list{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-vibe-list>.nai-s-tok>img{width:22px;height:22px}\n.nai-s-vibe-knobs{display:flex;flex-wrap:wrap;gap:10px 16px}\n.nai-s-vibe-knob{display:flex;flex:1 1 140px;flex-direction:column;gap:3px;min-width:0;font-size:11.5px;color:var(--ink3)}\n.nai-s-vibe-knob>input[type=range]{width:100%;height:16px;margin:0;accent-color:var(--ink2)}\n.nai-s-write-head{display:flex;align-items:center;gap:8px;padding:8px 12px 0;font-size:12px;color:var(--ink3)}\n.nai-s-write textarea{display:block;width:100%;min-height:64px;padding:6px 12px 8px;border:0;outline:none;resize:vertical;background:none;color:var(--ink);font:inherit;font-size:13px;line-height:1.55}\n.nai-s-attach{display:flex;flex-wrap:wrap;gap:6px;padding:0 12px 8px}\n.nai-s-tok{display:inline-flex;align-items:center;gap:6px;max-width:100%;height:26px;padding:0 4px 0 6px;border:1px solid var(--line);border-radius:13px;background:var(--wash);color:var(--ink2);font-size:12px}\n.nai-s-tok>img{width:18px;height:18px;border-radius:4px;object-fit:cover}\n.nai-s-tok>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-tok>button{flex:none;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:none;color:var(--ink3);font:inherit;line-height:1;cursor:pointer}\n.nai-s-tok>button:hover{background:var(--press);color:var(--ink)}\n.nai-s-tok[data-kind=\"char\"]{border-color:color-mix(in srgb,var(--ink) 25%,transparent)}\n.nai-s-write-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 6px 6px 8px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-check-inline{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink2);cursor:pointer}\n.nai-s-check-inline input{accent-color:var(--primary);margin:0}\n.nai-s-cap{display:flex;flex-direction:column;gap:8px}\n.nai-s-cap-head{display:flex;align-items:center;gap:8px}\n.nai-s-cap-head>strong{font-size:12px;font-weight:600;color:var(--ink2)}\n.nai-s-cap-tools>select{flex:0 1 auto;width:auto;min-width:0;max-width:60%;height:24px;padding:0 6px;font-size:12px}\n.nai-s-cap-head>select{width:auto;max-width:52%;height:24px;font-size:12px}\n.nai-s-cap-pair{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:6px}\n.nai-s-cap-pair textarea{min-height:58px}\n.nai-s-cap-pair textarea.nai-s-neg{background:color-mix(in srgb,var(--bad) 3%,var(--paper))}\n.nai-s-charrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px}\n.nai-s-adder{width:auto;max-width:14em;height:26px;padding:0 8px;border-radius:999px;font-size:12px;color:var(--ink2);flex:0 1 auto}\n.nai-s-adder:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-chartag{display:inline-flex;align-items:center;overflow:hidden;border:1px solid var(--line);border-radius:999px;background:var(--paper);animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-chartag[data-open=\"1\"]{border-color:var(--ink);background:color-mix(in srgb,var(--ink) 7%,var(--paper))}\n.nai-s-chartag-main{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 2px 0 10px;border:0;background:none;color:inherit;font:inherit;font-size:12px;cursor:pointer;border-radius:999px 0 0 999px}\n.nai-s-chartag-main:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-chartag-name{max-width:9.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}\n.nai-s-chartag-pos{padding:0 5px;border-radius:6px;background:var(--wash);color:var(--ink3);font-family:var(--mono);font-size:10.5px;line-height:16px}\n.nai-s-chartag[data-open=\"1\"] .nai-s-chartag-pos{background:var(--paper);color:var(--ink2)}\n.nai-s-chartag-x{display:flex;align-items:center;justify-content:center;width:22px;height:26px;border:0;background:none;color:var(--ink3);font:inherit;font-size:13px;line-height:1;cursor:pointer;border-radius:0 999px 999px 0}\n.nai-s-chartag-x:hover{background:var(--press);color:var(--ink)}\n.nai-s-chartag-x:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-row-card{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 10px;padding:8px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-row-card>.nai-s-cap-pair{grid-column:2}\n.nai-s-row-top{grid-column:2;display:flex;align-items:center;gap:6px;min-width:0}\n.nai-s-row-top>input{flex:1;min-width:0;height:24px;font-size:12px}\n.nai-s-row-num{font-family:var(--mono);font-size:11px;color:var(--ink3)}\n.nai-s-grid5{grid-row:1/span 2;display:grid;grid-template-columns:repeat(5,12px);grid-auto-rows:12px;gap:2px;align-self:start;padding:3px;border-radius:6px;background:var(--wash);outline:none}\n.nai-s-grid5:focus-visible{box-shadow:var(--focus)}\n.nai-s-grid5>span{border-radius:2px;background:color-mix(in srgb,var(--ink) 9%,transparent);cursor:pointer}\n.nai-s-grid5>span:hover{background:color-mix(in srgb,var(--ink) 25%,transparent)}\n.nai-s-grid5>span[data-on=\"1\"]{background:var(--ink)}\n.nai-s-grid5[data-auto=\"1\"]>span[data-mid=\"1\"]{box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--ink) 30%,transparent)}\n.nai-s-grid5-cap{grid-row:3;justify-self:center;font-family:var(--mono);font-size:10px;color:var(--ink3)}\n.nai-s-market{display:flex;flex-direction:column;gap:8px}\n.nai-s-market-tabs{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-market-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:4px;max-height:260px;overflow-y:auto;padding:1px}\n.nai-s-tag{display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:5px 7px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--paper);color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0}\n.nai-s-tag:hover{background:var(--hover)}\n.nai-s-tag[aria-pressed=\"true\"]{border-color:var(--ink);background:color-mix(in srgb,var(--ink) 6%,var(--paper))}\n.nai-s-tag:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-tag>b{font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-tag>i{font-style:normal;font-family:var(--mono);font-size:10.5px;color:var(--ink3);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-seed{display:inline-flex;align-items:center;gap:2px}\n.nai-s-seed>input{width:96px;height:28px}\n.nai-s-chars{display:flex;flex-direction:column;gap:6px}\n.nai-s-cgroup{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden}\n.nai-s-cgroup-head{display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--wash)}\n.nai-s-cgroup-head>strong{flex:1;min-width:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cgroup[data-off=\"1\"] .nai-s-char{opacity:.55}\n.nai-s-char{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-top:1px solid var(--line-soft)}\n.nai-s-char-head{display:flex;align-items:baseline;gap:8px}\n.nai-s-char-head>strong{flex:1;min-width:0;font-size:13px;word-break:break-word}\n.nai-s-char-keys{font-size:11.5px;color:var(--ink3);word-break:break-word}\n.nai-s-char-dna{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-family:var(--mono);font-size:11.5px;color:var(--ink2);word-break:break-word}\n.nai-s-char-acts{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-char[data-picked=\"1\"]{background:color-mix(in srgb,var(--ink) 4%,transparent)}\n.nai-s-editor{display:flex;flex-direction:column;gap:9px;padding:12px;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--paper);box-shadow:0 6px 22px rgba(0,0,0,.06)}\n.nai-s-editor-title{display:flex;align-items:center;gap:8px;font-weight:600}\n.nai-s-varrow{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,2fr) auto;gap:6px;align-items:start}\n.nai-s-drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:120px;padding:14px;border:1.5px dashed var(--line-strong);border-radius:var(--r-md);background:var(--wash);color:var(--ink3);font-size:12.5px;text-align:center;cursor:pointer}\n.nai-s-drop:hover,.nai-s-drop[data-drop=\"1\"]{border-color:var(--ink);color:var(--ink)}\n.nai-s-drop:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-drop>img{max-width:100%;max-height:220px;border-radius:8px;object-fit:contain}\n.nai-s-artedit{display:flex;flex-direction:column;gap:8px;padding:10px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-badge{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:9px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn);font-size:10.5px;font-weight:600}\n.nai-s-viewer{position:fixed;inset:0;width:100%;height:100dvh;z-index:2147483200;display:grid;place-items:center;padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));background:rgba(8,9,11,.52);backdrop-filter:blur(7px);color:#f3f4f6;--ink:#f3f4f6;--ink2:#d1d5db;--ink3:#9ca3af;--paper:rgba(32,33,36,.92);--wash:rgba(255,255,255,.06);--line:rgba(255,255,255,.16);--line-strong:rgba(255,255,255,.28);--hover:rgba(255,255,255,.08);--press:rgba(255,255,255,.14);opacity:0;transition:opacity .16s ease}\n.nai-s-viewer.is-open{opacity:1}\n.nai-s-viewer.is-closing{opacity:0;transition-duration:.12s}\n.nai-s-viewer-panel{display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;width:min(94vw,980px);height:min(88dvh,760px);max-height:100%;overflow:hidden;border-radius:16px;background:#111318;box-shadow:0 28px 80px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.08);transform:scale(.97) translateY(6px);transition:transform .2s cubic-bezier(.16,1,.3,1)}\n.nai-s-viewer.is-open .nai-s-viewer-panel{transform:none}\n.nai-s-viewer.is-closing .nai-s-viewer-panel{transform:scale(.98);transition-duration:.12s}\n.nai-s-viewer-head{display:flex;align-items:center;gap:12px;padding:10px 10px 10px 14px;border-bottom:1px solid rgba(255,255,255,.1)}\n.nai-s-viewer-headtext{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}\n.nai-s-viewer-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:600}\n.nai-s-viewer-detail{color:#9ca3af;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-viewer-close{flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px 0 10px;border:1px solid rgba(255,255,255,.24);border-radius:999px;background:rgba(255,255,255,.1);color:#fff;font:inherit;font-size:12.5px;cursor:pointer;transition:background .14s,border-color .14s,transform .1s}\n.nai-s-viewer-close:hover{background:rgba(255,255,255,.2);border-color:rgba(255,255,255,.4)}\n.nai-s-viewer-close:active{transform:scale(.96)}\n.nai-s-viewer-close:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-close-x{font-size:13px;line-height:1}\n.nai-s-viewer-stage{position:relative;display:flex;align-items:center;justify-content:center;min-height:0;padding:14px 52px;overflow:hidden;cursor:zoom-in;background:#0c0e12;touch-action:none}\n.nai-s-viewer-stage[data-zoomed=\"1\"]{cursor:grab}\n.nai-s-viewer-stage[data-dragging=\"1\"]{cursor:grabbing}\n.nai-s-viewer-frame{width:100%;height:100%;display:flex;align-items:center;justify-content:center;transform-origin:center;transition:transform .14s cubic-bezier(.16,1,.3,1);will-change:transform}\n.nai-s-viewer-frame[data-dragging=\"1\"]{transition:none!important}\n.nai-s-viewer-frame>img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;box-shadow:0 12px 40px rgba(0,0,0,.5);background:repeating-conic-gradient(#2a2b2f 0% 25%,#212226 0% 50%) 50%/16px 16px;-webkit-user-select:none;user-select:none;animation:nai-fade .24s ease both}\n.nai-s-viewer-nav{position:absolute;top:50%;transform:translateY(-50%);width:38px;height:56px;border:0;border-radius:9px;background:rgba(255,255,255,.08);color:#fff;font-size:26px;line-height:1;cursor:pointer;opacity:0;transition:opacity .16s,background .16s}\n.nai-s-viewer-stage:hover .nai-s-viewer-nav,.nai-s-viewer-nav:focus-visible{opacity:1}\n.nai-s-viewer-nav[data-dir=\"prev\"]{left:8px}\n.nai-s-viewer-nav[data-dir=\"next\"]{right:8px}\n.nai-s-viewer-nav:hover:not(:disabled){background:rgba(255,255,255,.18)}\n.nai-s-viewer-nav:disabled{opacity:0;cursor:default}\n.nai-s-viewer-nav:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-strip{display:flex;gap:6px;overflow-x:auto;padding:8px 12px;background:rgba(255,255,255,.03);border-top:1px solid rgba(255,255,255,.08);scrollbar-width:thin;scroll-behavior:smooth}\n.nai-s-viewer-cell{flex:none;width:42px;height:56px;padding:0;overflow:hidden;border:0;border-radius:6px;background:rgba(255,255,255,.06);cursor:pointer;opacity:.5;transition:opacity .15s,box-shadow .15s,transform .15s}\n.nai-s-viewer-cell>img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-viewer-cell:hover{opacity:.85}\n.nai-s-viewer-cell[aria-selected=\"true\"]{opacity:1;box-shadow:0 0 0 2px #fff;transform:translateY(-2px)}\n.nai-s-viewer-cell:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n.nai-s-viewer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 12px;max-height:38dvh;overflow-y:auto;background:rgba(255,255,255,.04);border-top:1px solid rgba(255,255,255,.08)}\n.nai-s-viewer-acts{display:flex;flex-wrap:wrap;gap:6px}\n.nai-s-viewer-acts [hidden]{display:none!important}\n.nai-s-viewer .nai-s-btn{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);color:#f3f4f6;text-decoration:none}\n.nai-s-viewer .nai-s-btn:hover:not(:disabled){background:rgba(255,255,255,.16)}\n.nai-s-viewer .nai-s-btn[data-kind=\"danger\"]{color:#ffb4ae;border-color:rgba(255,120,110,.4)}\n@media (max-width:720px){.nai-s-viewer{padding:max(6px,env(safe-area-inset-top)) 6px max(6px,env(safe-area-inset-bottom))}.nai-s-viewer-panel{width:100%;height:min(96dvh,100%);border-radius:12px}.nai-s-viewer-acts{flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}.nai-s-viewer-stage{padding:8px 34px}.nai-s-viewer-nav{width:30px;height:44px;font-size:20px}.nai-s-viewer-head{padding:8px}.nai-s-viewer-close{padding:0 10px}}\n.nai-s-body{container-type:inline-size}\n.nai-s-flash-link{flex:none;border:0;background:none;color:inherit;font:inherit;font-size:12px;font-weight:600;text-decoration:underline;text-underline-offset:2px;cursor:pointer;opacity:1!important;padding:0 2px}\n.nai-s-failcard{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--bad) 35%,var(--line));border-radius:var(--r-md);background:color-mix(in srgb,var(--bad) 5%,var(--paper));animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-failcard-head{display:flex;align-items:center;gap:6px;color:var(--bad);font-size:12.5px}\n.nai-s-failcard-msg{margin:0;font-size:12.5px;line-height:1.55;color:var(--ink);white-space:pre-wrap;word-break:break-word}\n.nai-s-failcard-issues{margin:0;padding-left:18px;font-size:12px;color:var(--ink2)}\n.nai-s-failcard-raw>summary{cursor:pointer;font-size:12px;color:var(--ink2)}\n.nai-s-logjson{max-height:280px;margin:6px 0;padding:8px 10px;overflow:auto;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word}\n.nai-s-loglist{display:flex;flex-direction:column;max-height:min(52vh,460px);overflow-y:auto;border:1px solid var(--line-soft);border-radius:var(--r-sm)}\n.nai-s-logrow{border-bottom:1px solid var(--line-soft)}\n.nai-s-logrow:last-child{border-bottom:0}\n.nai-s-logrow-head{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px;align-items:baseline;width:100%;padding:6px 9px;border:0;background:none;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer}\n.nai-s-logrow-head:hover{background:var(--hover)}\n.nai-s-logrow-head:focus-visible{outline:none;box-shadow:inset var(--focus)}\n.nai-s-logrow-time{color:var(--ink3);font-size:10.5px}\n.nai-s-logrow-event{padding:0 6px;border-radius:6px;background:var(--wash);color:var(--ink2);font-size:11px;white-space:nowrap}\n.nai-s-logrow-sum{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}\n.nai-s-logrow[data-level=\"warn\"] .nai-s-logrow-event{background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}\n.nai-s-logrow[data-level=\"error\"] .nai-s-logrow-event{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}\n.nai-s-logrow[data-open=\"1\"]{background:var(--wash)}\n.nai-s-logrow[data-open=\"1\"] .nai-s-logrow-sum{white-space:normal}\n.nai-s-logrow-body{padding:0 9px 8px}\n.nai-s-flash[data-tone=\"busy\"]{background:var(--wash);color:var(--ink2)}\n.nai-s-flash[data-tone=\"busy\"]>button{opacity:1;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink)}\n.nai-s-write-bar>select.nai-s-write-char{width:auto;max-width:42%;height:24px;padding:0 6px;font-size:12px}\n.nai-s-balance{display:flex;flex-direction:column;gap:5px;padding-top:4px;border-top:1px solid var(--line-soft)}\n.nai-s-balance-row{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px;align-items:center;font-size:12px}\n.nai-s-balance-row>.nai-s-mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink2)}\n.nai-s-balance-key{color:var(--ink2)}\n.nai-s-gal-tile{padding:0;font:inherit;color:inherit;cursor:pointer}\n.nai-s-gal-tile[aria-pressed=\"true\"]{box-shadow:0 0 0 2px var(--ink)}\n.nai-s-gal-tile:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-gal-check{position:absolute;top:5px;left:5px;display:flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;border:1px solid var(--line-strong);background:color-mix(in srgb,var(--paper) 85%,transparent);font-size:11px}\n.nai-s-gal-check[data-on=\"1\"]{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}\n.nai-s-char-thumb{flex:none;display:block;width:40px;height:54px;padding:0;overflow:hidden;border:0;border-radius:6px;background:var(--wash);cursor:zoom-in;align-self:center;transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s}\n.nai-s-char-thumb img{width:100%;height:100%;object-fit:cover;display:block}\n.nai-s-char-thumb:hover{transform:translateY(-1px) scale(1.03);box-shadow:0 6px 16px rgba(0,0,0,.16)}\n.nai-s-char-thumb:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-cover{display:flex;flex-direction:column;gap:0;overflow:hidden;border-radius:var(--r-md);background:var(--paper);box-shadow:0 0 0 1px var(--line)}\n.nai-s-cover-art{position:relative;display:block;width:100%;aspect-ratio:16/10;max-height:min(38vh,300px);padding:0;border:0;background:var(--wash);cursor:zoom-in;overflow:hidden}\n.nai-s-cover-art>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 28%;animation:nai-fade .3s ease both}\n.nai-s-cover-art>.nai-s-swatch{position:absolute;inset:0;font-size:13px}\n.nai-s-cover-scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(6,7,9,.88),rgba(6,7,9,.42) 46%,rgba(6,7,9,0));pointer-events:none}\n.nai-s-cover-text{position:absolute;left:10px;right:10px;bottom:8px;display:flex;flex-direction:column;gap:1px;color:#fff;text-align:left;pointer-events:none}\n.nai-s-cover-title{font-size:13px;font-weight:600;line-height:1.3;text-shadow:0 1px 3px rgba(0,0,0,.55);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}\n.nai-s-cover-sub{font-size:11px;color:rgba(255,255,255,.78);font-family:var(--mono);letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cover-zoom{position:absolute;top:8px;right:8px;display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:rgba(10,12,16,.5);backdrop-filter:blur(6px);color:#fff;font-size:12px;opacity:0;transition:opacity .15s}\n.nai-s-cover-art:hover .nai-s-cover-zoom,.nai-s-cover-art:focus-visible .nai-s-cover-zoom{opacity:1}\n.nai-s-cover-art:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #fff}\n.nai-s-cover-body{display:flex;flex-direction:column;gap:6px;padding:8px}\n.nai-s-nav>.nai-s-tab{padding-left:2px;padding-right:2px}\n.nai-s-style{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);overflow:hidden}\n.nai-s-style[data-open=\"1\"]{border-color:var(--line-strong);box-shadow:0 6px 22px rgba(0,0,0,.08)}\n.nai-s-stylebar{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 8px}\n.nai-s-stylebar[data-empty=\"1\"]{background:var(--wash)}\n.nai-s-stylebar-art{flex:none;width:44px;height:58px;padding:0;overflow:hidden;border:0;border-radius:8px;background:var(--wash);cursor:pointer}\n.nai-s-stylebar-art img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-stylebar-art:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-stylebar-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}\n.nai-s-stylebar-label{font-size:11px;color:var(--ink3)}\n.nai-s-stylebar-name{font-weight:600;font-size:13.5px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-stylebar[data-empty=\"1\"] .nai-s-stylebar-name{font-weight:500;color:var(--ink2)}\n.nai-s-stylebar-tags{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink3);font-size:11px}\n.nai-s-stylebar-acts{flex:none;display:flex;gap:4px;align-items:center}\n.nai-s-stylepick{display:flex;flex-direction:column;gap:8px;padding:10px;border-top:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-styles{display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:9px;max-height:min(56vh,560px);overflow-y:auto;padding:2px}\n.nai-s-stylecard{position:relative;aspect-ratio:3/4;overflow:hidden;border-radius:var(--r-md);background:var(--wash);box-shadow:0 0 0 1px var(--line-soft);animation:nai-card-in .26s cubic-bezier(.16,1,.3,1) both}\n.nai-s-stylecard-pick{position:absolute;inset:0;display:block;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}\n.nai-s-stylecard-art{position:absolute;inset:0;overflow:hidden}\n.nai-s-stylecard-art img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .38s cubic-bezier(.16,1,.3,1);animation:nai-fade .3s ease both}\n.nai-s-stylecard-art>.nai-s-swatch{position:absolute;inset:0;font-size:22px}\n.nai-s-stylecard:hover .nai-s-stylecard-art img{transform:scale(1.07)}\n.nai-s-stylecard-scrim{position:absolute;inset:0;background:linear-gradient(to top,rgba(6,7,9,.9),rgba(6,7,9,.4) 44%,rgba(6,7,9,0));pointer-events:none}\n.nai-s-stylecard-text{position:absolute;left:9px;right:9px;bottom:8px;display:flex;flex-direction:column;gap:1px;color:#fff;pointer-events:none}\n.nai-s-stylecard-name{font-size:12px;font-weight:600;line-height:1.3;word-break:break-all;text-shadow:0 1px 3px rgba(0,0,0,.55);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.nai-s-stylecard-meta{font-family:var(--mono);font-size:10.5px;color:rgba(255,255,255,.72);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-stylecard[data-selected=\"1\"]{box-shadow:0 0 0 2px var(--ink)}\n.nai-s-stylecard[data-selected=\"1\"] .nai-s-stylecard-name{color:#fff}\n.nai-s-stylecard-pick:focus-visible{outline:none;box-shadow:inset 0 0 0 2px #fff}\n.nai-s-stylecard-eye{position:absolute;top:7px;right:7px;display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:50%;background:rgba(10,12,16,.52);backdrop-filter:blur(6px);color:#fff;font-size:12px;line-height:1;cursor:zoom-in;opacity:0;transform:scale(.88);transition:opacity .15s,transform .15s,background .15s}\n.nai-s-stylecard:hover .nai-s-stylecard-eye,.nai-s-stylecard-eye:focus-visible{opacity:1;transform:none}\n.nai-s-stylecard-eye:hover{background:rgba(10,12,16,.78)}\n.nai-s-stylecard-eye:focus-visible{outline:none;box-shadow:0 0 0 2px #fff}\n@media (hover:none){.nai-s-stylecard-eye{opacity:1;transform:none}.nai-s-stylecard-eye{position:absolute}}\n.nai-s-swatch{display:flex;align-items:center;justify-content:center;width:100%;height:100%;padding:0 4px;text-align:center;line-height:1.25;word-break:break-all;background:hsl(var(--hue,220) 45% 88%);color:hsl(var(--hue,220) 35% 32%);font-size:14px;font-weight:600;letter-spacing:.02em}\nbody[data-ds-dark-theme] .nai-s-swatch{background:hsl(var(--hue,220) 22% 26%);color:hsl(var(--hue,220) 45% 82%)}\n.nai-s-swatch[data-blank=\"1\"]{background:var(--paper);color:var(--ink4);font-weight:400}\n.nai-s-current .nai-s-swatch{flex:none;width:44px;height:62px;border-radius:6px}\n.nai-s-artist .nai-s-swatch{flex:none;width:34px;height:48px;border-radius:4px;font-size:12px}\n.nai-s-btn{will-change:auto}\n.nai-s-btn:active:not(:disabled){transform:scale(.972)}\n.nai-s-btn{transition:background .12s,border-color .12s,opacity .12s,transform .1s ease}\n.nai-s-tab[aria-selected=\"true\"]::after{animation:nai-tab-in .22s cubic-bezier(.16,1,.3,1) both}\n.nai-s-pane:not([hidden]){animation:nai-fade .18s ease both}\n.nai-s-flash{animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-flash[data-tone=\"busy\"]{position:relative;padding-left:22px}\n.nai-s-flash[data-tone=\"busy\"]::before{content:\"\";position:absolute;left:9px;top:50%;width:7px;height:7px;margin-top:-3.5px;border-radius:50%;background:var(--ink);animation:nai-pulse 1.3s ease-in-out infinite}\n.nai-s-stylepick,.nai-s-editor{animation:nai-rise-in .2s cubic-bezier(.16,1,.3,1) both}\n.nai-s-char{animation:nai-card-in .26s cubic-bezier(.16,1,.3,1) both}\n.nai-s-cgroup{animation:nai-fade .22s ease both}\n.nai-s-shot,.nai-s-gal-tile{transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s}\n.nai-s-shot:hover{transform:translateY(-1px);box-shadow:0 6px 18px rgba(0,0,0,.14)}\n.nai-s-shot img,.nai-s-charref-art img,.nai-s-char-thumb img{animation:nai-fade .3s ease both}\n.nai-s-balance-row{animation:nai-fade .24s ease both}\n@keyframes nai-fade{from{opacity:0}to{opacity:1}}\n@keyframes nai-rise-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}\n@keyframes nai-card-in{from{opacity:0;transform:translateY(6px) scale(.985)}to{opacity:1;transform:none}}\n@keyframes nai-tab-in{from{opacity:0;transform:scaleX(.25)}to{opacity:1;transform:none}}\n@keyframes nai-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.82)}}\n@keyframes nai-step-next{from{opacity:0;transform:translateX(26px)}to{opacity:1;transform:none}}\n@keyframes nai-step-prev{from{opacity:0;transform:translateX(-26px)}to{opacity:1;transform:none}}\n@media (prefers-reduced-motion:reduce){\n.nai-s *,.nai-s *::before,.nai-s *::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}\n.nai-s-viewer-nav{opacity:1!important}\n.nai-s-flash[data-tone=\"busy\"]::before{animation:nai-pulse 1.8s ease-in-out infinite!important;animation-duration:1.8s!important;animation-iteration-count:infinite!important}\n}\n\n/* ============================================================================\n   Desktop Studio Upgrades (Option B + Option C + About & Auto-Update)\n   Strictly aligned with DESIGN.md: 8px rhythm, 1px borders, monochrome chrome,\n   status-only semantic colors, dark-first + light-isomorphic tokens.\n   ============================================================================ */\n\n/* Shell layout: narrow sidebar keeps top tabs; wide plugin page (>=1100px) uses left icon rail */\n.nai-s-shell{display:flex;flex-direction:column;flex:1;min-height:0}\n.nai-s-rail{display:none}\n.nai-s-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}\n.nai-s-status-bar{display:flex;align-items:center;gap:6px;padding:6px 10px 2px 14px}\n.nai-s-status-bar .nai-s-status{padding:4px 0;flex:1;min-width:0}\n.nai-s-cmd-trigger{flex:none;display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font:inherit;font-size:11.5px;cursor:pointer;transition:border-color .12s,color .12s}\n.nai-s-cmd-trigger:hover{border-color:var(--line-strong);color:var(--ink)}\n.nai-s-kbd{display:inline-flex;align-items:center;height:18px;padding:0 5px;border:1px solid var(--line);border-radius:4px;background:var(--paper);color:var(--ink3);font-family:var(--mono);font-size:10px;line-height:1}\n.nai-s-tab-inner{display:inline-flex;align-items:center;justify-content:center;gap:5px;position:relative}\n.nai-s-tab-dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}\n.nai-s-tab-dot[data-ready=\"1\"]{background:var(--ok)}\n\n@media (min-width:1100px){\n  .nai-s-page{max-width:min(1480px,96vw)}\n  .nai-s-page .nai-s-shell{flex-direction:row}\n  .nai-s-page .nai-s-nav{display:none}\n  .nai-s-page .nai-s-rail{display:flex;flex-direction:column;flex:none;width:168px;padding:12px 8px;gap:4px;border-right:1px solid var(--line-soft);background:var(--wash)}\n  .nai-s-rail-btn{display:flex;align-items:center;gap:9px;width:100%;height:34px;padding:0 10px;border:1px solid transparent;border-radius:var(--r-sm);background:none;color:var(--ink2);font:inherit;font-size:13px;text-align:left;cursor:pointer;transition:background .12s,color .12s,border-color .12s}\n  .nai-s-rail-btn:hover{background:var(--hover);color:var(--ink)}\n  .nai-s-rail-btn[aria-selected=\"true\"]{background:var(--paper);border-color:var(--line);color:var(--ink);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent)}\n  .nai-s-rail-btn:focus-visible{outline:none;box-shadow:var(--focus)}\n  .nai-s-rail-foot{margin-top:auto;padding-top:8px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:6px}\n  .nai-s-rail-ver{padding:0 10px;font-family:var(--mono);font-size:11px;color:var(--ink3);display:flex;align-items:center;gap:6px}\n}\n\n/* Split-pane desktop studio grids (>= 920px inside plugin page) */\n.nai-s-split{display:flex;flex-direction:column;gap:12px}\n.nai-s-split-left,.nai-s-split-right{display:flex;flex-direction:column;gap:12px;min-width:0}\n@media (min-width:920px){\n  .nai-s-page .nai-s-split-create{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(320px,.9fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-create>.nai-s-split-right{position:sticky;top:0}\n  .nai-s-page .nai-s-split-edit{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-edit>.nai-s-split-right{position:sticky;top:0}\n  .nai-s-page .nai-s-split-gallery{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(300px,.85fr);gap:16px;align-items:start}\n  .nai-s-page .nai-s-split-gallery>.nai-s-split-right{position:sticky;top:0}\n}\n\n/* VirtualGrid */\n.nai-s-vgrid{display:grid;align-content:start}\n.nai-s-vgrid .nai-s-shot{aspect-ratio:2/3}\n.nai-s-vgrid-scroll{scrollbar-width:thin}\n\n/* Unified DESIGN.md Picker Modals */\n.nai-s-modal-backdrop{position:fixed;inset:0;z-index:2147483000;background:rgba(8,9,11,.46);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:24px;animation:nai-fade .14s ease both}\n.nai-s-modal{width:min(800px,94vw);max-height:80vh;display:flex;flex-direction:column;overflow:hidden;border-radius:var(--r-md);border:1px solid var(--line);background:var(--paper);color:var(--ink);box-shadow:0 16px 48px rgba(0,0,0,.28);animation:nai-rise-in .16s ease both}\n.nai-s-modal-head{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line-soft);background:var(--wash)}\n.nai-s-modal-grid{padding:12px;overflow-y:auto;flex:1 1 auto;min-height:0;display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(132px,1fr))}\n.nai-s-modal-card{padding:6px;cursor:pointer;text-align:left;border-radius:var(--r-sm);border:1px solid var(--line);background:var(--paper);color:var(--ink);transition:border-color .12s,background .12s}\n.nai-s-modal-card:hover{background:var(--hover);border-color:var(--line-strong)}\n.nai-s-modal-card[data-selected=\"1\"]{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}\n.nai-s-modal-card>img{display:block;width:100%;height:120px;object-fit:contain;border-radius:4px;background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px}\n.nai-s-modal-card-name{margin-top:6px;font-size:11px;color:var(--ink3);word-break:break-all;line-height:1.35}\n\n/* Toast Stack */\n.nai-s-toasts{position:fixed;right:16px;bottom:16px;z-index:2147483300;display:flex;flex-direction:column;gap:8px;max-width:min(360px,calc(100vw - 32px));pointer-events:none}\n.nai-s-toast{pointer-events:auto;display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--ink);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.16);animation:nai-rise-in .16s ease both}\n.nai-s-toast-msg{flex:1;min-width:0;word-break:break-word}\n.nai-s-toast-x{flex:none;border:0;background:none;color:var(--ink3);font:inherit;cursor:pointer;padding:0 2px}\n.nai-s-toast-x:hover{color:var(--ink)}\n\n/* Command Palette (Ctrl+K) */\n.nai-s-cmdk-backdrop{position:fixed;inset:0;z-index:2147483250;background:rgba(8,9,11,.46);backdrop-filter:blur(4px);display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;animation:nai-fade .12s ease both}\n.nai-s-cmdk{width:min(540px,94vw);max-height:66vh;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--paper);color:var(--ink);box-shadow:0 20px 60px rgba(0,0,0,.32);animation:nai-rise-in .14s ease both}\n.nai-s-cmdk-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line-soft)}\n.nai-s-cmdk-input{flex:1;min-width:0;border:0;outline:none;background:none;color:var(--ink);font:inherit;font-size:13.5px}\n.nai-s-cmdk-list{flex:1;min-height:0;overflow-y:auto;padding:6px}\n.nai-s-cmdk-empty{padding:24px 12px;text-align:center;color:var(--ink3);font-size:12px}\n.nai-s-cmdk-item{display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;border:0;border-radius:var(--r-sm);background:none;color:var(--ink);font:inherit;font-size:12.5px;text-align:left;cursor:pointer}\n.nai-s-cmdk-item[aria-selected=\"true\"]{background:var(--hover)}\n.nai-s-cmdk-group{flex:none;min-width:52px;font-size:11px;color:var(--ink3)}\n.nai-s-cmdk-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cmdk-hint{flex:none;color:var(--ink3);font-size:11px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-cmdk-foot{display:flex;align-items:center;gap:6px;padding:6px 12px;border-top:1px solid var(--line-soft);background:var(--wash);color:var(--ink3);font-size:11px}\n\n/* Prompt Token & Weight Bar */\n.nai-s-tokenbar{display:flex;flex-direction:column;gap:6px;padding:6px 8px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-tokenbar-row{display:flex;align-items:center;gap:6px}\n.nai-s-tokenbar-acts{display:inline-flex;align-items:center;gap:2px}\n.nai-s-tokenbar-pills{display:flex;flex-wrap:wrap;gap:4px}\n.nai-s-wchip{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;border:1px solid var(--line);background:var(--paper);color:var(--ink2);font-size:10.5px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.nai-s-wchip[data-neg=\"1\"]{border-color:color-mix(in srgb,var(--warn) 40%,var(--line));color:var(--warn)}\n.nai-s-wchip[data-kind=\"char\"]{border-color:var(--ink3);color:var(--ink)}\n\n/* Inpaint Canvas Zoom & Brush Cursor */\n.nai-s-canvas-viewport{overflow:auto;max-height:min(62vh,640px);border:1px solid var(--line);border-radius:var(--r-md);background:var(--wash);padding:8px;display:flex;justify-content:center}\n.nai-s-canvas-viewport .nai-s-canvas{border:0;flex:none;transform-origin:top center;transition:transform .14s ease}\n.nai-s-brush-ring{position:absolute;pointer-events:none;border-radius:50%;border:1.5px solid #ff3b30;box-shadow:0 0 0 1px rgba(255,255,255,.7);transform:translate(-50%,-50%);z-index:2}\n.nai-s-brush-ring[data-erase=\"1\"]{border-style:dashed;border-color:var(--ink)}\n\n/* Before / After Compare Slider */\n.nai-s-compare{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-compare-head{display:flex;align-items:center;gap:8px;font-size:12px}\n.nai-s-compare-stage{position:relative;overflow:hidden;border-radius:var(--r-sm);border:1px solid var(--line-soft);background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px;cursor:ew-resize;user-select:none;touch-action:none;max-height:min(52vh,520px);display:flex;align-items:center;justify-content:center}\n.nai-s-compare-stage:focus-visible{outline:none;box-shadow:var(--focus)}\n.nai-s-compare-img{display:block;width:100%;max-height:min(52vh,520px);object-fit:contain;pointer-events:none}\n.nai-s-compare-clip{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}\n.nai-s-compare-divider{position:absolute;top:0;bottom:0;width:1.5px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.45);transform:translateX(-50%);pointer-events:none}\n.nai-s-compare-handle{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:var(--primary);color:var(--on-primary);border:1.5px solid #fff;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.35)}\n.nai-s-compare-tag{position:absolute;bottom:8px;padding:2px 7px;border-radius:4px;background:rgba(12,14,18,.72);color:#fff;font-size:11px;pointer-events:none}\n.nai-s-compare-tag[data-side=\"before\"]{left:8px}\n.nai-s-compare-tag[data-side=\"after\"]{right:8px}\n\n/* Session Timeline */\n.nai-s-timeline{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-timeline-head{display:flex;align-items:center;gap:6px;font-size:12px}\n.nai-s-timeline-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto}\n.nai-s-tl-item{display:flex;align-items:center;gap:8px;padding:6px;border:1px solid var(--line-soft);border-radius:var(--r-sm);background:var(--wash)}\n.nai-s-tl-thumb{flex:none;width:36px;height:48px;padding:0;border:0;border-radius:4px;overflow:hidden;cursor:pointer;background:var(--paper)}\n.nai-s-tl-thumb>img{display:block;width:100%;height:100%;object-fit:cover}\n.nai-s-tl-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}\n.nai-s-tl-meta{font-size:10.5px;color:var(--ink3);display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nai-s-tl-diff{padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}\n.nai-s-tl-prompt{font-size:11.5px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)}\n\n/* Inline Gallery Inspector (Wide Desktop) */\n.nai-s-inspector{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper)}\n.nai-s-inspector-art{position:relative;border-radius:var(--r-sm);overflow:hidden;background:repeating-conic-gradient(color-mix(in srgb,var(--ink) 7%,transparent) 0% 25%,transparent 0% 50%) 50%/14px 14px;cursor:zoom-in}\n.nai-s-inspector-art>img{display:block;width:100%;max-height:min(48vh,460px);object-fit:contain}\n.nai-s-inspector-zoom{position:absolute;top:8px;right:8px;width:28px;height:28px;border:0;border-radius:50%;background:rgba(10,12,16,.58);color:#fff;font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center}\n.nai-s-inspector-name{font-size:12px;font-weight:600;word-break:break-all}\n.nai-s-gal-tile[data-inspected=\"1\"]{box-shadow:0 0 0 2px var(--ink)}\n@media (max-width:919px){\n  .nai-s-gallery-inspector-col{display:none}\n}\n\n/* About & Auto-Update Tab */\n.nai-s-about{max-width:760px}\n.nai-s-about-card{display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--paper);box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 4%,transparent)}\n.nai-s-about-hero{display:flex;flex-direction:column;gap:4px}\n.nai-s-about-title-wrap{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.nai-s-about-name{font-size:15px;font-weight:600;letter-spacing:-.01em}\n.nai-s-about-kv{display:grid;grid-template-columns:88px minmax(0,1fr);gap:6px 12px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft)}\n.nai-s-progress{display:flex;flex-direction:column;gap:6px}\n.nai-s-progress-track{height:6px;border-radius:3px;background:var(--wash);overflow:hidden;border:1px solid var(--line-soft)}\n.nai-s-progress-bar{height:100%;background:var(--primary);border-radius:3px;transition:width .2s ease}\n.nai-s-progress-bar[data-indeterminate=\"1\"]{animation:nai-pulse 1.3s ease-in-out infinite}\n.nai-s-release-notes{margin:0;max-height:240px;overflow:auto;padding:8px 10px;border-radius:var(--r-sm);background:var(--wash);color:var(--ink2);font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}\n\n\n/* ---- v1.0.2: Virtual folders, Danbooru online tags, Precise Reference & inline char editor ---- */\n.nai-s-folderbar {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.nai-s-chip-add {\n  border-style: dashed;\n  color: var(--ink3);\n}\n.nai-s-artist-wrap {\n  display: flex;\n  align-items: stretch;\n  gap: 4px;\n}\n.nai-s-artist-wrap > .nai-s-artist {\n  flex: 1;\n  min-width: 0;\n}\n.nai-s-artist-folder-sel {\n  width: 82px;\n  min-width: 64px;\n  font-size: 11px;\n  padding: 2px 4px;\n  border-radius: 6px;\n}\n.nai-s-char-inline-edit {\n  margin-top: 8px;\n  border-left: 2px solid var(--accent, var(--ink));\n}\n.nai-s-pref-row {\n  display: flex;\n  gap: 10px;\n  padding: 8px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg2);\n}\n.nai-s-pref-thumb {\n  width: 64px;\n  height: 86px;\n  object-fit: cover;\n  border-radius: 6px;\n  border: 1px solid var(--line);\n  flex-shrink: 0;\n  background: var(--bg);\n}\n.nai-s-pref-body {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n.nai-s-pref-name {\n  font-size: 12px;\n  font-weight: 600;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-pref-picker {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));\n  gap: 6px;\n  max-height: 200px;\n  overflow-y: auto;\n  padding: 6px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg);\n}\n.nai-s-pref-pick {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 3px;\n  padding: 3px;\n  border: 1px solid var(--line);\n  border-radius: 6px;\n  background: var(--bg2);\n  color: var(--ink);\n  cursor: pointer;\n  font-size: 11px;\n}\n.nai-s-pref-pick:hover {\n  border-color: var(--ink3);\n}\n.nai-s-pref-pick img {\n  width: 100%;\n  height: 68px;\n  object-fit: cover;\n  border-radius: 4px;\n}\n.nai-s-pref-pick span {\n  width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  text-align: center;\n}\n.nai-s-db-count {\n  font-size: 10px;\n  color: var(--ink3);\n  margin-left: 4px;\n}\n\n\n/* ---- v1.0.3: Visual aspect-ratio icon picker, top sampling strip & saved precise-ref presets ---- */\n.nai-s-sampling-dock {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 10px 12px;\n  border: 1px solid var(--line);\n  border-radius: 10px;\n  background: var(--bg2);\n}\n.nai-s-sampling-dock-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  cursor: pointer;\n  user-select: none;\n}\n.nai-s-sampling-dock-title {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--ink);\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n}\n.nai-s-sampling-dock-meta {\n  flex: 1;\n  min-width: 0;\n  text-align: right;\n  font-size: 11px;\n  color: var(--ink3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-ratios {\n  display: grid;\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n  gap: 8px;\n}\n.nai-s-ratio-btn {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 10px;\n  border: 1px solid var(--line);\n  border-radius: 9px;\n  background: var(--bg);\n  color: var(--ink2);\n  cursor: pointer;\n  text-align: left;\n  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 120ms ease;\n}\n.nai-s-ratio-btn:hover {\n  border-color: var(--ink3);\n  color: var(--ink);\n}\n.nai-s-ratio-btn:active {\n  transform: scale(0.985);\n}\n.nai-s-ratio-btn[aria-pressed='true'] {\n  border-color: var(--ink);\n  background: var(--bg2);\n  color: var(--ink);\n  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--ink);\n}\n.nai-s-ratio-icon {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex-shrink: 0;\n  width: 26px;\n  height: 26px;\n  border-radius: 6px;\n  background: color-mix(in srgb, var(--ink) 5%, transparent);\n}\n.nai-s-ratio-btn[aria-pressed='true'] .nai-s-ratio-icon {\n  background: color-mix(in srgb, var(--ink) 11%, transparent);\n}\n.nai-s-ratio-meta {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  gap: 1px;\n}\n.nai-s-ratio-title {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  font-size: 12px;\n  font-weight: 600;\n  line-height: 1.2;\n}\n.nai-s-ratio-tag {\n  font-size: 10px;\n  font-weight: 500;\n  padding: 1px 4px;\n  border-radius: 4px;\n  background: color-mix(in srgb, var(--ink) 7%, transparent);\n  color: var(--ink3);\n}\n.nai-s-ratio-btn[aria-pressed='true'] .nai-s-ratio-tag {\n  background: var(--ink);\n  color: var(--bg);\n}\n.nai-s-ratio-dim {\n  font-size: 10.5px;\n  color: var(--ink3);\n  line-height: 1.2;\n  white-space: nowrap;\n}\n.nai-s-ratios-compact .nai-s-ratio-btn {\n  padding: 6px 8px;\n  gap: 6px;\n}\n.nai-s-ratios-compact .nai-s-ratio-icon {\n  width: 22px;\n  height: 22px;\n}\n.nai-s-sampling-dock-body {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding-top: 8px;\n  border-top: 1px solid var(--line);\n}\n.nai-s-pref-box {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 8px 10px;\n  border-top: 1px solid var(--line);\n  background: color-mix(in srgb, var(--ink) 2%, transparent);\n}\n.nai-s-pref-pick-wrap {\n  position: relative;\n  display: flex;\n}\n.nai-s-pref-pick-wrap > .nai-s-pref-pick {\n  width: 100%;\n}\n.nai-s-pref-pick-del {\n  position: absolute;\n  top: 2px;\n  right: 2px;\n  width: 18px;\n  height: 18px;\n  border-radius: 99px;\n  border: none;\n  background: rgba(0, 0, 0, 0.62);\n  color: #fff;\n  font-size: 12px;\n  line-height: 1;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n}\n.nai-s-pref-pick-del:hover {\n  background: var(--bad, #d33);\n}\n\n/* ---- v1.0.4: Standalone ref card, Quota Gauge, 3-View Artist Gallery & Render Motion ---- */\n.nai-s-ref-card {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 10px 12px;\n  border: 1px solid var(--line);\n  border-radius: var(--r-md);\n  background: var(--paper);\n}\n.nai-s-composer-bar-meta {\n  border-bottom: 1px solid var(--line-soft);\n}\n\n/* Header Quota Gauge & Popover */\n.nai-s-quota-wrap {\n  position: relative;\n  flex: none;\n}\n.nai-s-quota-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  height: 24px;\n  padding: 0 8px;\n  border: 1px solid var(--line);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n  color: var(--ink2);\n  font: inherit;\n  font-size: 11px;\n  cursor: pointer;\n  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;\n}\n.nai-s-quota-pill:hover,\n.nai-s-quota-pill[aria-expanded='true'] {\n  border-color: var(--line-strong);\n  color: var(--ink);\n  background: var(--paper);\n}\n.nai-s-quota-pill:focus-visible {\n  outline: none;\n  box-shadow: var(--focus);\n}\n.nai-s-quota-mini {\n  display: inline-flex;\n  flex-direction: column;\n  gap: 2px;\n  line-height: 1;\n}\n.nai-s-quota-minibar {\n  display: flex;\n  width: 34px;\n  height: 3px;\n  border-radius: 99px;\n  overflow: hidden;\n  background: color-mix(in srgb, var(--ink) 12%, transparent);\n}\n.nai-s-quota-minibar-anlas {\n  width: 40px;\n}\n.nai-s-quota-minifill {\n  height: 100%;\n  border-radius: 99px;\n  background: var(--ok);\n  transition: width 220ms ease;\n}\n.nai-s-quota-minifill[data-tone='warn'] { background: var(--warn); }\n.nai-s-quota-minifill[data-tone='bad'] { background: var(--bad); }\n.nai-s-quota-minifill[data-tone='muted'] { background: var(--ink3); }\n.nai-s-quota-kcount {\n  padding: 1px 4px;\n  border-radius: 4px;\n  background: color-mix(in srgb, var(--ink) 8%, transparent);\n  color: var(--ink3);\n  font-size: 10px;\n}\n\n.nai-s-quota-pop {\n  position: absolute;\n  top: calc(100% + 6px);\n  right: 0;\n  z-index: 2147482900;\n  width: min(328px, calc(100vw - 24px));\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding: 12px;\n  border: 1px solid var(--line-strong);\n  border-radius: var(--r-md);\n  background: var(--paper);\n  color: var(--ink);\n  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.22);\n  animation: nai-rise-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;\n}\n.nai-s-quota-pop-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12.5px;\n}\n.nai-s-qtier {\n  display: inline-flex;\n  align-items: center;\n  height: 18px;\n  padding: 0 6px;\n  border-radius: 99px;\n  background: color-mix(in srgb, var(--ink) 8%, transparent);\n  color: var(--ink2);\n  font-family: var(--mono);\n  font-size: 10.5px;\n  font-weight: 600;\n}\n.nai-s-quota-hero {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.nai-s-quota-ring-row {\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 8px 10px;\n  border: 1px solid var(--line-soft);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n}\n.nai-s-quota-ring-box {\n  position: relative;\n  flex: none;\n  width: 64px;\n  height: 64px;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n.nai-s-quota-ring-arc {\n  stroke: var(--ok);\n  transition: stroke-dashoffset 320ms cubic-bezier(0.16, 1, 0.3, 1), stroke 200ms ease;\n}\n.nai-s-quota-ring-box[data-tone='warn'] .nai-s-quota-ring-arc { stroke: var(--warn); }\n.nai-s-quota-ring-box[data-tone='bad'] .nai-s-quota-ring-arc { stroke: var(--bad); }\n.nai-s-quota-ring-box[data-tone='muted'] .nai-s-quota-ring-arc { stroke: var(--ink4); }\n.nai-s-quota-ring-val {\n  position: absolute;\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--ink);\n}\n.nai-s-quota-ring-info {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n.nai-s-quota-sec-title {\n  font-size: 12px;\n  font-weight: 600;\n  color: var(--ink);\n}\n.nai-s-quota-ok {\n  font-size: 11.5px;\n  color: var(--ok);\n  font-weight: 500;\n}\n.nai-s-quota-eta {\n  font-size: 11.5px;\n  color: var(--ink2);\n}\n.nai-s-quota-anlas-card {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 8px 10px;\n  border: 1px solid var(--line-soft);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n}\n.nai-s-qbar-track {\n  display: flex;\n  height: 5px;\n  flex: 1;\n  min-width: 44px;\n  border-radius: 99px;\n  overflow: hidden;\n  background: color-mix(in srgb, var(--ink) 10%, transparent);\n}\n.nai-s-qbar-lg {\n  height: 7px;\n}\n.nai-s-qbar-fill {\n  height: 100%;\n  border-radius: 99px;\n  background: var(--ok);\n  transition: width 220ms ease;\n}\n.nai-s-qbar-fill[data-tone='warn'] { background: var(--warn); }\n.nai-s-qbar-fill[data-tone='bad'] { background: var(--bad); }\n.nai-s-qbar-seg[data-seg='fixed'] {\n  height: 100%;\n  background: var(--ink);\n}\n.nai-s-qbar-seg[data-seg='purchased'] {\n  height: 100%;\n  background: var(--ok);\n}\n.nai-s-quota-legend {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n  font-size: 11px;\n  color: var(--ink2);\n}\n.nai-s-quota-leg-item {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n.nai-s-quota-swatch {\n  display: inline-block;\n  width: 8px;\n  height: 8px;\n  border-radius: 2px;\n}\n.nai-s-quota-swatch[data-seg='fixed'] { background: var(--ink); }\n.nai-s-quota-swatch[data-seg='purchased'] { background: var(--ok); }\n.nai-s-quota-pool {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding-top: 6px;\n  border-top: 1px solid var(--line-soft);\n}\n.nai-s-qlist {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n.nai-s-qrow {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 6px 8px;\n  border: 1px solid var(--line-soft);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n}\n.nai-s-qrow-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12px;\n}\n.nai-s-qrow-name {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-weight: 500;\n}\n.nai-s-qrow-bars {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));\n  gap: 6px 10px;\n  align-items: center;\n}\n.nai-s-qrow-meter {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n}\n.nai-s-qrow-lbl {\n  font-size: 10.5px;\n  color: var(--ink2);\n  flex: none;\n}\n.nai-s-qrow-sub {\n  font-size: 10px;\n  color: var(--ink3);\n  flex: none;\n}\n\n/* 3-View Artist Gallery & Smart Filter Bar */\n.nai-s-artgal {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n.nai-s-artgal-bar {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n.nai-s-artgal-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  flex: 1 1 200px;\n}\n.nai-s-artgal-tools {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.nai-s-artgal-src {\n  width: auto !important;\n  max-width: 150px;\n  height: 26px !important;\n  padding: 0 6px !important;\n  font-size: 11.5px !important;\n}\n.nai-s-viewseg {\n  display: inline-flex;\n  align-items: center;\n  padding: 2px;\n  border: 1px solid var(--line);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n  gap: 2px;\n}\n.nai-s-viewbtn {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 22px;\n  padding: 0 7px;\n  border: 0;\n  border-radius: 6px;\n  background: none;\n  color: var(--ink3);\n  font: inherit;\n  font-size: 11.5px;\n  cursor: pointer;\n  transition: background 120ms ease, color 120ms ease;\n}\n.nai-s-viewbtn:hover {\n  color: var(--ink);\n}\n.nai-s-viewbtn[aria-pressed='true'] {\n  background: var(--paper);\n  color: var(--ink);\n  font-weight: 600;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);\n}\n\n/* Poster View (3:4 photo + scrim + overlaid text + editorial coverless poster) */\n.nai-s-artposters {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));\n  gap: 10px;\n  max-height: min(64vh, 660px);\n  overflow-y: auto;\n  padding: 2px;\n}\n.nai-s-artposters.is-compact {\n  grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));\n  max-height: min(52vh, 480px);\n}\n@media (min-width: 1100px) {\n  .nai-s-page .nai-s-artposters:not(.is-compact) {\n    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));\n  }\n}\n.nai-s-artcard-plain {\n  position: absolute;\n  inset: 0;\n  display: flex;\n  flex-direction: column;\n  align-items: flex-start;\n  justify-content: flex-start;\n  padding: 36px 10px 46px;\n  background: var(--wash);\n  color: var(--ink3);\n  overflow: hidden;\n}\n.nai-s-artcard-plain-snip {\n  font-size: 10.5px;\n  line-height: 1.45;\n  color: var(--ink3);\n  display: -webkit-box;\n  -webkit-line-clamp: 4;\n  -webkit-box-orient: vertical;\n  overflow: hidden;\n  word-break: break-word;\n}\n.nai-s-artcard-plain-mono {\n  margin: auto;\n  font-size: 18px;\n  font-weight: 600;\n  color: var(--ink4);\n}\n.nai-s-artcard-plain-text {\n  color: var(--ink) !important;\n  padding-top: 6px;\n  background: linear-gradient(to top, var(--paper) 75%, transparent);\n}\n.nai-s-artcard-plain-text .nai-s-stylecard-name {\n  color: var(--ink) !important;\n  text-shadow: none !important;\n}\n.nai-s-artcard-plain-text .nai-s-stylecard-meta {\n  color: var(--ink3) !important;\n}\n.nai-s-artcard[data-busy='1'] {\n  opacity: 0.7;\n}\n.nai-s-artcard-active {\n  position: absolute;\n  left: 8px;\n  bottom: 46px;\n  padding: 1px 6px;\n  border-radius: 99px;\n  background: var(--ink);\n  color: var(--paper);\n  font-size: 10px;\n  font-weight: 600;\n  pointer-events: none;\n}\n.nai-s-artcard-fav {\n  position: absolute;\n  top: 7px;\n  left: 7px;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 0;\n  border-radius: 50%;\n  background: rgba(10, 12, 16, 0.48);\n  backdrop-filter: blur(6px);\n  color: rgba(255, 255, 255, 0.85);\n  font-size: 12px;\n  line-height: 1;\n  cursor: pointer;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  opacity: 0;\n  transition: opacity 140ms ease, color 120ms ease;\n}\n.nai-s-artcard-fav.is-plain {\n  background: var(--paper);\n  border: 1px solid var(--line);\n  color: var(--ink3);\n  backdrop-filter: none;\n}\n.nai-s-artcard-fav[data-on='1'] {\n  opacity: 1;\n  color: #f59e0b;\n}\n.nai-s-artcard:hover .nai-s-artcard-fav,\n.nai-s-artcard-fav:focus-visible {\n  opacity: 1;\n}\n.nai-s-artcard-acts {\n  position: absolute;\n  top: 7px;\n  right: 7px;\n  display: flex;\n  gap: 4px;\n  opacity: 0;\n  transition: opacity 140ms ease;\n}\n.nai-s-artcard-acts.is-plain .nai-s-artcard-act {\n  background: var(--paper);\n  border: 1px solid var(--line);\n  color: var(--ink2);\n  backdrop-filter: none;\n}\n.nai-s-artcard-acts.is-plain .nai-s-artcard-act:hover:not(:disabled) {\n  background: var(--hover);\n  color: var(--ink);\n}\n.nai-s-artcard:hover .nai-s-artcard-acts,\n.nai-s-artcard:focus-within .nai-s-artcard-acts {\n  opacity: 1;\n}\n.nai-s-artcard-act {\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 0;\n  border-radius: 50%;\n  background: rgba(10, 12, 16, 0.56);\n  backdrop-filter: blur(6px);\n  color: #fff;\n  font-size: 11.5px;\n  line-height: 1;\n  cursor: pointer;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n.nai-s-artcard-act:hover:not(:disabled) {\n  background: rgba(10, 12, 16, 0.84);\n}\n@media (hover: none) {\n  .nai-s-artcard-fav,\n  .nai-s-artcard-acts {\n    opacity: 1;\n  }\n}\n\n/* Grid View (clean photo top + structured caption below) */\n.nai-s-artgrid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(154px, 1fr));\n  gap: 9px;\n  max-height: min(64vh, 660px);\n  overflow-y: auto;\n  padding: 2px;\n}\n.nai-s-artgrid.is-compact {\n  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));\n  max-height: min(52vh, 480px);\n}\n.nai-s-artgrid-card {\n  display: flex;\n  flex-direction: column;\n  border: 1px solid var(--line);\n  border-radius: var(--r-md);\n  background: var(--paper);\n  overflow: hidden;\n  transition: border-color 140ms ease, box-shadow 140ms ease;\n}\n.nai-s-artgrid-card:hover {\n  border-color: var(--line-strong);\n}\n.nai-s-artgrid-card[data-selected='1'] {\n  border-color: var(--ink);\n  box-shadow: 0 0 0 1px var(--ink);\n}\n.nai-s-artgrid-main {\n  display: flex;\n  flex-direction: column;\n  flex: 1;\n  padding: 0;\n  border: 0;\n  background: none;\n  color: inherit;\n  font: inherit;\n  text-align: left;\n  cursor: pointer;\n}\n.nai-s-artgrid-thumb {\n  position: relative;\n  width: 100%;\n  aspect-ratio: 4 / 3;\n  overflow: hidden;\n  background: var(--wash);\n}\n.nai-s-artgrid-thumb > img {\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n  display: block;\n}\n.nai-s-artgrid-body {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  padding: 7px 8px 5px;\n}\n.nai-s-artgrid-title {\n  font-size: 12px;\n  font-weight: 600;\n  line-height: 1.3;\n  display: -webkit-box;\n  -webkit-line-clamp: 1;\n  -webkit-box-orient: vertical;\n  overflow: hidden;\n  word-break: break-all;\n}\n.nai-s-artgrid-sub {\n  font-size: 10.5px;\n  color: var(--ink3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-artgrid-foot {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  padding: 4px 7px 6px;\n  border-top: 1px solid var(--line-soft);\n  background: var(--wash);\n}\n\n/* Enhanced List View */\n.nai-s-artlist {\n  grid-template-columns: minmax(0, 1fr);\n}\n@media (min-width: 1100px) {\n  .nai-s-page .nai-s-artlist {\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n  }\n}\n.nai-s-artlist-fav,\n.nai-s-artlist-icon {\n  flex: none;\n  width: 24px;\n  height: 24px;\n  padding: 0;\n  border: 0;\n  border-radius: 6px;\n  background: none;\n  color: var(--ink3);\n  font-size: 12px;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  align-self: center;\n}\n.nai-s-artlist-fav:hover,\n.nai-s-artlist-icon:hover:not(:disabled) {\n  background: var(--hover);\n  color: var(--ink);\n}\n.nai-s-artlist-fav[data-on='1'],\n.nai-s-artlist-icon[data-on='1'] {\n  color: #d97706;\n}\n.nai-s-artlist-row1 {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.nai-s-artlist-row1 > b {\n  font-weight: 600;\n  font-size: 12.5px;\n}\n.nai-s-artlist-sub {\n  display: block;\n  font-size: 10.5px;\n  color: var(--ink3);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-arttag-mini {\n  display: inline-flex;\n  align-items: center;\n  padding: 0 5px;\n  height: 16px;\n  border-radius: 4px;\n  background: color-mix(in srgb, var(--ink) 7%, transparent);\n  color: var(--ink2);\n  font-size: 10px;\n  font-weight: 500;\n}\n.nai-s-artid-mini {\n  font-size: 10px;\n  color: var(--ink4);\n}\n\n/* Clean Progress Bar & MIT ldrs-style SVG Ring Spinner (No Background Flash) */\n.nai-s-render-canvas {\n  position: relative;\n  width: 100%;\n  max-height: min(46vh, 460px);\n  border: 1px solid var(--line);\n  border-radius: var(--r-md);\n  background: var(--wash);\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  gap: 12px;\n  padding: 22px 18px;\n  text-align: center;\n  animation: nai-rise-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;\n}\n.nai-s-ldr-ring {\n  width: 34px;\n  height: 34px;\n  animation: nai-ldr-rotate 1.6s linear infinite;\n}\n.nai-s-ldr-track {\n  fill: none;\n  stroke: color-mix(in srgb, var(--ink) 12%, transparent);\n  stroke-width: 3.5;\n}\n.nai-s-ldr-car {\n  fill: none;\n  stroke: var(--ink);\n  stroke-width: 3.5;\n  stroke-linecap: round;\n  stroke-dasharray: 28, 100;\n  stroke-dashoffset: 0;\n  animation: nai-ldr-stretch 1.4s ease-in-out infinite;\n}\n.nai-s-render-stage {\n  font-size: 13px;\n  font-weight: 600;\n  color: var(--ink);\n}\n.nai-s-render-prog {\n  width: min(260px, 88%);\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.nai-s-render-bar {\n  width: 100%;\n  height: 6px;\n  border-radius: 99px;\n  background: color-mix(in srgb, var(--ink) 12%, transparent);\n  overflow: hidden;\n}\n.nai-s-render-bar > span {\n  display: block;\n  height: 100%;\n  border-radius: 99px;\n  background: var(--ink);\n  transition: width 380ms cubic-bezier(0.16, 1, 0.3, 1);\n}\n.nai-s-render-meta {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  font-size: 11px;\n  color: var(--ink3);\n}\n.nai-s-shot[data-fresh='1'] img {\n  animation: nai-develop 280ms cubic-bezier(0.16, 1, 0.3, 1) both;\n}\n.nai-s-style[data-pulse='1'] {\n  animation: nai-style-pulse 420ms cubic-bezier(0.16, 1, 0.3, 1);\n}\n@keyframes nai-ldr-rotate {\n  100% { transform: rotate(360deg); }\n}\n@keyframes nai-ldr-stretch {\n  0% { stroke-dasharray: 4, 120; stroke-dashoffset: 0; }\n  50% { stroke-dasharray: 64, 120; stroke-dashoffset: -22px; }\n  100% { stroke-dasharray: 64, 120; stroke-dashoffset: -98px; }\n}\n@keyframes nai-develop {\n  from {\n    opacity: 0;\n    transform: scale(0.99);\n  }\n  to {\n    opacity: 1;\n    transform: none;\n  }\n}\n@keyframes nai-style-pulse {\n  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ink) 32%, transparent); }\n  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 16%, transparent); border-color: var(--ink); }\n  100% { box-shadow: none; }\n}\n\n/* Batch Action Bar, Collection Picker Modal & Gallery Tile Collect Button */\n.nai-s-batchbar {\n  padding: 6px 8px;\n  border: 1px solid var(--line);\n  border-radius: var(--r-sm);\n  background: var(--wash);\n}\n.nai-s-colmodal {\n  width: min(360px, 92vw);\n}\n.nai-s-colmodal-list {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 10px;\n  max-height: 44vh;\n  overflow-y: auto;\n}\n.nai-s-colmodal-item {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 8px 10px;\n  border: 1px solid var(--line-soft);\n  border-radius: var(--r-sm);\n  background: var(--paper);\n  color: var(--ink);\n  font: inherit;\n  font-size: 12.5px;\n  text-align: left;\n  cursor: pointer;\n  transition: border-color 120ms ease, background 120ms ease;\n}\n.nai-s-colmodal-item:hover:not(:disabled) {\n  background: var(--hover);\n  border-color: var(--line-strong);\n}\n.nai-s-colmodal-item[data-active='1'] {\n  border-color: var(--ink);\n  background: var(--wash);\n  font-weight: 600;\n}\n.nai-s-colmodal-ico {\n  flex: none;\n  font-size: 13px;\n}\n.nai-s-colmodal-name {\n  flex: 1;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.nai-s-colmodal-cur {\n  font-size: 10.5px;\n  color: var(--ok);\n  font-weight: 600;\n}\n.nai-s-colmodal-cnt {\n  font-size: 11px;\n  color: var(--ink3);\n}\n.nai-s-colmodal-new {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 8px 10px;\n  border-top: 1px solid var(--line-soft);\n  background: var(--wash);\n}\n.nai-s-colmodal-foot {\n  display: flex;\n  justify-content: flex-end;\n  padding: 6px 10px 8px;\n  border-top: 1px solid var(--line-soft);\n}\n.nai-s-gal-tile-wrap {\n  position: relative;\n}\n.nai-s-gal-tile-btn {\n  display: block;\n  width: 100%;\n  height: 100%;\n  padding: 0;\n  border: 0;\n  background: none;\n  cursor: pointer;\n}\n.nai-s-gal-fav {\n  position: absolute;\n  top: 5px;\n  right: 5px;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 50%;\n  background: rgba(10, 12, 16, 0.52);\n  backdrop-filter: blur(4px);\n  color: rgba(255, 255, 255, 0.85);\n  font-size: 11.5px;\n  line-height: 1;\n  cursor: pointer;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  opacity: 0;\n  transition: opacity 120ms ease;\n}\n.nai-s-gal-fav[data-on='1'] {\n  opacity: 1;\n  color: #fbbf24;\n}\n.nai-s-gal-tile-wrap:hover .nai-s-gal-fav,\n.nai-s-gal-fav:focus-visible {\n  opacity: 1;\n}\n"
     }
     __modules["./tabs/about.js"] = function(require, exports, module) {
       /**

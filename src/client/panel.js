@@ -18,7 +18,7 @@ const { CompareSlider } = require('./components/compare-slider.js')
 const { PromptTokenBar } = require('./components/prompt-tools.js')
 const { SessionTimeline } = require('./components/session-timeline.js')
 const { GalleryInspector } = require('./components/gallery-inspector.js')
-const { FolderBar } = require('./components/folder-bar.js')
+const { FolderBar, CollectionPickerModal } = require('./components/folder-bar.js')
 const { PreciseRefCard } = require('./components/precise-ref.js')
 const { AspectRatioPicker } = require('./components/aspect-picker.js')
 const { QuotaGauge, QuotaList } = require('./components/quota-gauge.js')
@@ -121,6 +121,11 @@ function NaiPanel(props) {
   artistFavOnlyRef.current = artistFavOnly
   const [stylePulse, setStylePulse] = React.useState(false)
   const [freshShotName, setFreshShotName] = React.useState('')
+  const [artistSubTab, setArtistSubTab] = React.useState('all') // 'all' | 'favorites'
+  const [gallerySubTab, setGallerySubTab] = React.useState('history') // 'history' | 'favorites'
+  const [galleryAllTotal, setGalleryAllTotal] = React.useState(0)
+  const [galleryFavTotal, setGalleryFavTotal] = React.useState(0)
+  const [collectTarget, setCollectTarget] = React.useState(null)
   const [artistFolders, setArtistFolders] = React.useState([])
   const [artistFolder, setArtistFolder] = React.useState('')
   const artistFolderRef = React.useRef('')
@@ -1016,7 +1021,8 @@ function NaiPanel(props) {
     try {
       const body = await api('/artists/folders/delete', { method: 'POST', body: JSON.stringify({ id }) })
       setArtistFolders(body.folders ?? [])
-      const nextFolder = artistFolderRef.current === id ? '' : artistFolderRef.current
+      const fallback = artistSubTab === 'favorites' ? '__favorites__' : ''
+      const nextFolder = artistFolderRef.current === id ? fallback : artistFolderRef.current
       setArtistFolder(nextFolder)
       await loadArtists(artistQuery, artistGroup, nextFolder)
     } catch (err) {
@@ -1031,8 +1037,102 @@ function NaiPanel(props) {
     try {
       const body = await api('/artists/folders/assign', { method: 'POST', body: JSON.stringify({ ids, folderId }) })
       setArtistFolders(body.folders ?? [])
+      if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
       await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
-      pushToast(t('folderMoved'), 'ok')
+      pushToast(folderId === '' ? t('favRemovedToast') : t('folderMoved'), 'ok')
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
+  const onBatchDeleteArtists = async (ids) => {
+    if (!Array.isArray(ids) || ids.length === 0) return
+    setBusy('artist-batch-del')
+    setError('')
+    try {
+      const body = await api('/artists/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) })
+      if (body.status) setStatus(body.status)
+      else await refreshStatus()
+      if (Array.isArray(body.folders)) setArtistFolders(body.folders)
+      if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
+      await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+      setNotice(`${t('artistBatchDeleted')} ${body.deletedCount ?? ids.length}`)
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const openArtistCollect = (ids, title, currentFolderId = '') => {
+    const cleanIds = (Array.isArray(ids) ? ids : [ids]).filter((x) => Number.isInteger(Number(x)))
+    if (cleanIds.length === 0) return
+    setCollectTarget({ kind: 'artist', ids: cleanIds, title, currentFolderId })
+  }
+  const openGalleryCollect = (names, title, currentFolderId = '') => {
+    const cleanNames = (Array.isArray(names) ? names : [names]).filter(Boolean)
+    if (cleanNames.length === 0) return
+    setCollectTarget({ kind: 'gallery', names: cleanNames, title, currentFolderId })
+  }
+  const onConfirmCollectFolder = async (folderId) => {
+    if (!collectTarget) return
+    const cur = collectTarget
+    setBusy('collect')
+    setError('')
+    try {
+      if (cur.kind === 'artist') {
+        const body = await api('/artists/folders/assign', { method: 'POST', body: JSON.stringify({ ids: cur.ids, folderId }) })
+        const list = body.folders ?? artistFolders
+        setArtistFolders(list)
+        if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
+        await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+        const folderName = list.find((f) => f.id === folderId)?.name ?? ''
+        pushToast(folderId === '' ? t('favRemovedToast') : `${t('favSavedToast')}「${folderName}」`, 'ok')
+      } else {
+        const body = await api('/gallery/folders/assign', { method: 'POST', body: JSON.stringify({ names: cur.names, folderId }) })
+        const list = body.folders ?? galleryFolders
+        setGalleryFolders(list)
+        setGallerySel([])
+        await loadGallery(0, false, galleryFolderRef.current)
+        const folderName = list.find((f) => f.id === folderId)?.name ?? ''
+        pushToast(folderId === '' ? t('favRemovedToast') : `${t('favSavedToast')}「${folderName}」`, 'ok')
+      }
+      setCollectTarget(null)
+    } catch (err) {
+      setError(routeError(err))
+    } finally {
+      setBusy('')
+    }
+  }
+  const onCreateAndCollectFolder = async (folderName) => {
+    if (!collectTarget) return
+    const cur = collectTarget
+    setBusy('collect')
+    setError('')
+    try {
+      if (cur.kind === 'artist') {
+        const saved = await api('/artists/folders/save', { method: 'POST', body: JSON.stringify({ name: folderName }) })
+        const fid = saved.folder?.id
+        if (fid) {
+          const body = await api('/artists/folders/assign', { method: 'POST', body: JSON.stringify({ ids: cur.ids, folderId: fid }) })
+          setArtistFolders(body.folders ?? saved.folders ?? [])
+          if (Number.isFinite(Number(body.favoriteCount))) setArtistFavCount(Number(body.favoriteCount))
+          await loadArtists(artistQuery, artistGroup, artistFolderRef.current)
+          pushToast(`${t('favSavedToast')}「${saved.folder.name}」`, 'ok')
+        }
+      } else {
+        const saved = await api('/gallery/folders/save', { method: 'POST', body: JSON.stringify({ name: folderName }) })
+        const fid = saved.folder?.id
+        if (fid) {
+          const body = await api('/gallery/folders/assign', { method: 'POST', body: JSON.stringify({ names: cur.names, folderId: fid }) })
+          setGalleryFolders(body.folders ?? saved.folders ?? [])
+          setGallerySel([])
+          await loadGallery(0, false, galleryFolderRef.current)
+          pushToast(`${t('favSavedToast')}「${saved.folder.name}」`, 'ok')
+        }
+      }
+      setCollectTarget(null)
     } catch (err) {
       setError(routeError(err))
     } finally {
@@ -1698,6 +1798,8 @@ function NaiPanel(props) {
       })
       if (Array.isArray(body.folders)) setGalleryFolders(body.folders)
       setGalleryTotal(Number(body.total ?? files.length) || 0)
+      setGalleryAllTotal(Number(body.allTotal ?? body.total ?? files.length) || 0)
+      setGalleryFavTotal(Number(body.favoriteTotal ?? 0) || 0)
       setGalleryStats(await api('/gallery/stats').catch(() => null))
     } catch (err) {
       setError(routeError(err))
@@ -1725,7 +1827,8 @@ function NaiPanel(props) {
     try {
       const body = await api('/gallery/folders/delete', { method: 'POST', body: JSON.stringify({ id }) })
       setGalleryFolders(body.folders ?? [])
-      const nextFolder = galleryFolderRef.current === id ? '' : galleryFolderRef.current
+      const fallback = gallerySubTab === 'favorites' ? '__favorites__' : ''
+      const nextFolder = galleryFolderRef.current === id ? fallback : galleryFolderRef.current
       setGalleryFolder(nextFolder)
       await loadGallery(0, false, nextFolder)
     } catch (err) {
@@ -3524,13 +3627,10 @@ function NaiPanel(props) {
                 artists,
                 activeId: activeStyleId,
                 totalCount: artistTotal,
-                favoriteCount: artistFavCount,
                 styleTags: artistStyleTags,
                 activeStyleTag: artistStyleTag,
-                favoriteOnly: artistFavOnly,
                 groups: artistGroupsList.length > 0 ? artistGroupsList : groups,
                 activeGroup: artistGroup,
-                folders: artistFolders,
                 busy,
                 compact: true,
                 includeNoneCard: true,
@@ -3540,7 +3640,7 @@ function NaiPanel(props) {
                   if (id >= 0) setStylePickerOpen(false)
                 },
                 onPreview: openArtistPreview,
-                onToggleFavorite: onToggleArtistFavorite,
+                onPromptCollect: (row) => openArtistCollect([row.id], row.name, row.folderId),
                 onFilterChange: onArtistFilterChange,
                 onGenerateCover: onGenerateArtistSampleCover,
                 t
@@ -3559,6 +3659,13 @@ function NaiPanel(props) {
     // its index card moves to 设置 with a note on how to fill it.
     const hasBooks = (libInfo?.indexed ?? status?.libraries ?? []).some((row) => Number(row?.entries) > 0)
     const elapsed = busySince > 0 ? Math.max(0, Math.round((Date.now() - busySince) / 1000)) : 0
+    const estRenderSec = Math.max(8, Math.round(((Number(status?.steps) || 28) / 28) * 11))
+    const renderPct =
+      renderProgress && renderProgress.received > 0
+        ? renderProgress.total > 0
+          ? 82 + Math.min(18, Math.round((renderProgress.received / renderProgress.total) * 18))
+          : 90
+        : Math.max(6, Math.min(82, Math.round(82 * (1 - Math.exp(-(elapsed + 0.5) / (estRenderSec * 0.65))))))
     const renderStageText = String(busy).startsWith('artcover:')
       ? t('artistGenCoverRunning')
       : renderProgress && renderProgress.received > 0
@@ -4763,25 +4870,24 @@ function NaiPanel(props) {
                   className: 'nai-s-render-canvas',
                   style: { aspectRatio: `${Number(renderSize.width) || 832} / ${Number(renderSize.height) || 1216}` }
                 },
+                h(
+                  'svg',
+                  { className: 'nai-s-ldr-ring', viewBox: '0 0 40 40', 'aria-hidden': 'true' },
+                  h('circle', { className: 'nai-s-ldr-track', cx: 20, cy: 20, r: 16 }),
+                  h('circle', { className: 'nai-s-ldr-car', cx: 20, cy: 20, r: 16 })
+                ),
                 h('div', { className: 'nai-s-render-stage' }, renderStageText),
                 h(
                   'div',
-                  { className: 'nai-s-render-meta nai-s-mono' },
-                  h('span', null, `${elapsed}s`),
-                  h('span', null, `${renderSize.width ?? 832}×${renderSize.height ?? 1216}`),
-                  styleOn && styleName ? h('span', null, `· ${styleName}`) : null
+                  { className: 'nai-s-render-prog' },
+                  h('div', { className: 'nai-s-render-bar' }, h('span', { style: { width: `${renderPct}%` } })),
+                  h(
+                    'div',
+                    { className: 'nai-s-render-meta nai-s-mono' },
+                    h('span', null, `${renderPct}%`),
+                    h('span', null, `${renderSize.width ?? 832}×${renderSize.height ?? 1216} · ${elapsed}s`)
+                  )
                 ),
-                renderProgress && renderProgress.received > 0
-                  ? h(
-                      'div',
-                      { className: 'nai-s-render-bar' },
-                      h('span', {
-                        style: {
-                          width: renderProgress.total > 0 ? `${Math.min(100, Math.round((renderProgress.received / renderProgress.total) * 100))}%` : '65%'
-                        }
-                      })
-                    )
-                  : null,
                 btn(t('sideCancel'), onCancelRender, { kind: 'ghost', size: 's' })
               )
             : shots.length === 0
@@ -5427,43 +5533,62 @@ function NaiPanel(props) {
               )
             )
           : null,
-        h(FolderBar, {
-          folders: artistFolders,
-          active: artistFolder,
-          onSelect: (fid) => {
-            setArtistFolder(fid)
-            loadArtists(artistQuery, artistGroup, fid)
+        seg(
+          artistSubTab,
+          (nextTab) => {
+            setArtistSubTab(nextTab)
+            const nextFolder = nextTab === 'favorites' ? '__favorites__' : ''
+            setArtistFolder(nextFolder)
+            loadArtists(artistQuery, artistGroup, nextFolder)
           },
-          onSaveFolder: onSaveArtistFolder,
-          onDeleteFolder: onDeleteArtistFolder,
-          confirmKey,
-          confirmThen,
-          busy: busy === 'artist-folder',
-          t
-        }),
-        h('div', { className: 'nai-s-hint' }, `${t('artistCount')} ${artistTotal} · ${t('artistCurrent')}：${styleOn ? styleName : t('artistNone')}`),
+          [
+            ['all', `${t('artistTabAll')} (${artistTotal})`],
+            ['favorites', `★ ${t('favTabCollections')}${artistFavCount > 0 ? ` (${artistFavCount})` : ''}`]
+          ]
+        ),
+        artistSubTab === 'favorites'
+          ? h(FolderBar, {
+              folders: artistFolders,
+              active: artistFolder || '__favorites__',
+              favoritesMode: true,
+              totalCount: artistFavCount,
+              onSelect: (fid) => {
+                setArtistFolder(fid)
+                loadArtists(artistQuery, artistGroup, fid)
+              },
+              onSaveFolder: onSaveArtistFolder,
+              onDeleteFolder: onDeleteArtistFolder,
+              confirmKey,
+              confirmThen,
+              busy: busy === 'artist-folder',
+              t
+            })
+          : null,
+        h('div', { className: 'nai-s-hint' }, `${t('artistCount')} ${artistSubTab === 'favorites' ? artists.length : artistTotal} · ${t('artistCurrent')}：${styleOn ? styleName : t('artistNone')}`),
         h(ArtistGallery, {
           artists,
           activeId: activeStyleId,
           totalCount: artistTotal,
-          favoriteCount: artistFavCount,
           styleTags: artistStyleTags,
           activeStyleTag: artistStyleTag,
-          favoriteOnly: artistFavOnly,
           groups: artistGroupsList.length > 0 ? artistGroupsList : groups,
           activeGroup: artistGroup,
-          folders: artistFolders,
           busy,
           compact: false,
+          favoritesView: artistSubTab === 'favorites',
           includeNoneCard: false,
+          confirmKey,
+          confirmThen,
           artistThumb,
           onPick: onPickArtist,
           onPreview: openArtistPreview,
-          onToggleFavorite: onToggleArtistFavorite,
+          onPromptCollect: (row) => openArtistCollect([row.id], row.name, row.folderId),
           onFilterChange: onArtistFilterChange,
           onGenerateCover: onGenerateArtistSampleCover,
-          onAssignFolder: onAssignArtistFolder,
           onDedupe: onDedupeArtists,
+          onBatchCollect: (ids) => openArtistCollect(ids, `${ids.length} 条画师串`, ''),
+          onBatchUncollect: (ids) => onAssignArtistFolder(ids, ''),
+          onBatchDelete: onBatchDeleteArtists,
           t
         }),
       ),
@@ -5699,21 +5824,39 @@ function NaiPanel(props) {
         h(
           'div',
           { className: 'nai-s-split-left' },
-          h(FolderBar, {
-            folders: galleryFolders,
-            active: galleryFolder,
-            onSelect: (fid) => {
-              setGalleryFolder(fid)
+          seg(
+            gallerySubTab,
+            (nextTab) => {
+              setGallerySubTab(nextTab)
+              const nextFolder = nextTab === 'favorites' ? '__favorites__' : ''
+              setGalleryFolder(nextFolder)
               setGallerySel([])
-              loadGallery(0, false, fid)
+              loadGallery(0, false, nextFolder)
             },
-            onSaveFolder: onSaveGalleryFolder,
-            onDeleteFolder: onDeleteGalleryFolder,
-            confirmKey,
-            confirmThen,
-            busy: busy === 'gallery',
-            t
-          }),
+            [
+              ['history', `${t('favTabHistory')}${galleryAllTotal > 0 ? ` (${galleryAllTotal})` : ''}`],
+              ['favorites', `★ ${t('favTabCollections')}${galleryFavTotal > 0 ? ` (${galleryFavTotal})` : ''}`]
+            ]
+          ),
+          gallerySubTab === 'favorites'
+            ? h(FolderBar, {
+                folders: galleryFolders,
+                active: galleryFolder || '__favorites__',
+                favoritesMode: true,
+                totalCount: galleryFavTotal,
+                onSelect: (fid) => {
+                  setGalleryFolder(fid)
+                  setGallerySel([])
+                  loadGallery(0, false, fid)
+                },
+                onSaveFolder: onSaveGalleryFolder,
+                onDeleteFolder: onDeleteGalleryFolder,
+                confirmKey,
+                confirmThen,
+                busy: busy === 'gallery',
+                t
+              })
+            : null,
           h(
             'div',
             { className: 'nai-s-row' },
@@ -5727,28 +5870,26 @@ function NaiPanel(props) {
           gallerySelecting
             ? h(
                 'div',
-                { className: 'nai-s-row' },
-                btn(t('sideSelectAll'), () => setGallerySel((galleryList ?? []).map((file) => file.name)), { kind: 'ghost', size: 's' }),
-                galleryFolders.length > 0
-                  ? h(
-                      'select',
-                      {
-                        className: 'nai-s-in',
-                        style: { width: 'auto', height: 26 },
-                        disabled: gallerySel.length === 0 || busy === 'gallery',
-                        value: '__placeholder__',
-                        onChange: (event) => {
-                          const val = event.target.value
-                          if (val === '__placeholder__') return
-                          onAssignGalleryFolder(gallerySel, val)
-                        }
-                      },
-                      h('option', { value: '__placeholder__' }, t('folderMoveTo')),
-                      h('option', { value: '' }, t('folderUnfiled')),
-                      galleryFolders.map((f) => h('option', { key: f.id, value: f.id }, `📁 ${f.name}`))
+                { className: 'nai-s-row nai-s-batchbar' },
+                btn(
+                  gallerySel.length === (galleryList ?? []).length && gallerySel.length > 0 ? t('batchClearSel') : t('sideSelectAll'),
+                  () => setGallerySel(gallerySel.length === (galleryList ?? []).length ? [] : (galleryList ?? []).map((file) => file.name)),
+                  { kind: 'ghost', size: 's' }
+                ),
+                h('span', { className: 'nai-s-hint nai-s-mono' }, `${gallerySel.length} / ${(galleryList ?? []).length}`),
+                h('span', { className: 'nai-s-sp' }),
+                btn(
+                  `★ ${t('favBatchCollectBtn')}`,
+                  () => openGalleryCollect(gallerySel, `${gallerySel.length} 张作品`, ''),
+                  { size: 's', disabled: gallerySel.length === 0 || busy === 'gallery' }
+                ),
+                gallerySubTab === 'favorites'
+                  ? btn(
+                      t('favRemoveShort'),
+                      () => onAssignGalleryFolder(gallerySel, ''),
+                      { kind: 'ghost', size: 's', disabled: gallerySel.length === 0 || busy === 'gallery' }
                     )
                   : null,
-                h('span', { className: 'nai-s-sp' }),
                 btn(confirmKey === 'gal:sel' ? t('sideConfirmDelete') : `${t('sideDeleteSelected')} ${gallerySel.length}`, () => confirmThen('gal:sel', () => deleteRenders(gallerySel).catch(() => {})), {
                   kind: 'danger',
                   size: 's',
@@ -5759,7 +5900,7 @@ function NaiPanel(props) {
           galleryList === null
             ? h('p', { className: 'nai-s-hint' }, t('loading'))
             : galleryList.length === 0
-              ? h('div', { className: 'nai-s-empty' }, t('sideGalleryEmptyAll'))
+              ? h('div', { className: 'nai-s-empty' }, gallerySubTab === 'favorites' ? t('favGalleryEmpty') : t('sideGalleryEmptyAll'))
               : h(VirtualGrid, {
                   items: galleryList,
                   minItemWidth: 92,
@@ -5769,30 +5910,52 @@ function NaiPanel(props) {
                   renderItem: (file) => {
                     const chosen = gallerySel.includes(file.name)
                     const isInspected = !gallerySelecting && inspectedFile?.name === file.name
+                    const isFav = Boolean(file.folderId)
                     return h(
-                      'button',
+                      'div',
                       {
                         key: file.name,
-                        type: 'button',
-                        className: 'nai-s-shot nai-s-gal-tile',
-                        title: file.name,
+                        className: 'nai-s-shot nai-s-gal-tile nai-s-gal-tile-wrap',
                         'data-inspected': isInspected ? '1' : undefined,
-                        'aria-pressed': gallerySelecting ? (chosen ? 'true' : 'false') : undefined,
-                        onClick: () => {
-                          if (gallerySelecting) {
-                            setGallerySel((list) => (list.includes(file.name) ? list.filter((name) => name !== file.name) : [...list, file.name]))
-                          } else if (props.layout === 'side' || (typeof window !== 'undefined' && window.innerWidth < 920)) {
-                            openViewer(file.name, galleryList)
-                          } else {
-                            setGalleryInspectName(file.name)
+                        'aria-pressed': gallerySelecting ? (chosen ? 'true' : 'false') : undefined
+                      },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'nai-s-gal-tile-btn',
+                          title: file.folderName ? `${file.name} · ★ ${file.folderName}` : file.name,
+                          onClick: () => {
+                            if (gallerySelecting) {
+                              setGallerySel((list) => (list.includes(file.name) ? list.filter((name) => name !== file.name) : [...list, file.name]))
+                            } else if (props.layout === 'side' || (typeof window !== 'undefined' && window.innerWidth < 920)) {
+                              openViewer(file.name, galleryList)
+                            } else {
+                              setGalleryInspectName(file.name)
+                            }
+                          },
+                          onDoubleClick: () => {
+                            if (!gallerySelecting) openViewer(file.name, galleryList)
                           }
                         },
-                        onDoubleClick: () => {
-                          if (!gallerySelecting) openViewer(file.name, galleryList)
-                        }
-                      },
-                      h('img', { src: fileUrl(file.name), alt: '', loading: 'lazy', [IMG_ATTR]: '1', 'data-nai-name': file.name, 'data-nai-kind': 'gallery' }),
-                      gallerySelecting ? h('span', { className: 'nai-s-gal-check', 'data-on': chosen ? '1' : undefined }, chosen ? '✓' : '') : null
+                        h('img', { src: fileUrl(file.name), alt: '', loading: 'lazy', [IMG_ATTR]: '1', 'data-nai-name': file.name, 'data-nai-kind': 'gallery' })
+                      ),
+                      gallerySelecting
+                        ? h('span', { className: 'nai-s-gal-check', 'data-on': chosen ? '1' : undefined, style: { pointerEvents: 'none' } }, chosen ? '✓' : '')
+                        : h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'nai-s-gal-fav',
+                              'data-on': isFav ? '1' : undefined,
+                              title: file.folderName ? `★ ${file.folderName}` : t('favPickTitle'),
+                              onClick: (event) => {
+                                event.stopPropagation()
+                                openGalleryCollect([file.name], file.name, file.folderId)
+                              }
+                            },
+                            isFav ? '★' : '☆'
+                          )
                     )
                   }
                 }),
@@ -6663,6 +6826,15 @@ function NaiPanel(props) {
       h('datalist', { id: 'nai-s-models' }, MODELS.map((name) => h('option', { key: name, value: name }))),
       sourcePickerModal,
       galleryPickerModal,
+      h(CollectionPickerModal, {
+        target: collectTarget,
+        folders: collectTarget?.kind === 'gallery' ? galleryFolders : artistFolders,
+        busy: busy === 'collect',
+        onPickFolder: onConfirmCollectFolder,
+        onCreateAndPick: onCreateAndCollectFolder,
+        onClose: () => setCollectTarget(null),
+        t
+      }),
       h(CommandPalette, { open: cmdOpen, onClose: () => setCmdOpen(false), commands: paletteCommands, t }),
       h(ToastStack, { toasts, onDismiss: dismissToast })
     )
